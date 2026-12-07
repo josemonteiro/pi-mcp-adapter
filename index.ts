@@ -1853,10 +1853,6 @@ function installMcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions) {
         return;
       }
       if (!serverName) {
-        if (programmaticConfig) {
-          commandCtx.ui?.notify("Use /mcp-auth <server> to authenticate a server from the in-memory SDK config.", "info");
-          return;
-        }
         await commands.openMcpAuthPanel(state, pi, commandCtx, earlyConfigPath);
         return;
       }
