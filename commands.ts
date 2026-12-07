@@ -287,7 +287,11 @@ export async function showStatus(state: McpExtensionState, ctx: ExtensionContext
     for (const entry of catalog.entries) {
       const status = entry.statusLabel ?? entry.status;
       const icon = entry.status === "connected" || entry.status === "org-managed" ? "✓" : entry.status === "error" || entry.status === "unavailable" ? "✗" : "⚠";
-      const toolSuffix = ` (${entry.tools.length} tools)`;
+      const toolNames = entry.tools.map((tool) => tool.name);
+      const shownTools = toolNames.slice(0, 5).join(", ");
+      const toolSuffix = toolNames.length > 0
+        ? ` (${toolNames.length} tools: ${shownTools}${toolNames.length > 5 ? ", …" : ""})`
+        : " (0 tools)";
       const detail = entry.errorMessage ? ` — ${sanitizeTerminalText(entry.errorMessage)}` : "";
       lines.push(`${icon} ${sanitizeTerminalText(entry.name)}: ${sanitizeTerminalText(status)}${toolSuffix}${detail}`);
     }
