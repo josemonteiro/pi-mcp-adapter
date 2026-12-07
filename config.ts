@@ -243,12 +243,12 @@ export function getProjectPiMcpConfigPath(cwd = process.cwd()): string {
 
 let piMcpConfigEnabled = false;
 
-/** @internal Set once by the extension on Pi 0.99+, so every loader in the process agrees. */
+/** Set once by the extension on Pi 0.99+, so every loader in the process agrees. */
 export function setPiMcpConfigEnabled(enabled: boolean): void {
   piMcpConfigEnabled = enabled;
 }
 
-/** @internal */
+/** Whether the extension enabled Pi-native mcp.json compatibility for this process. */
 export function isPiMcpConfigEnabled(): boolean {
   return piMcpConfigEnabled;
 }

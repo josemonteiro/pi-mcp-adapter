@@ -98,9 +98,9 @@ export declare function getGenericGlobalConfigPath(): string;
 export declare function getProjectConfigPath(cwd?: string): string;
 export declare function getProjectPiConfigPath(cwd?: string): string;
 export declare function getProjectPiMcpConfigPath(cwd?: string): string;
-/** @internal Set once by the extension on Pi 0.99+, so every loader in the process agrees. */
+/** Set once by the extension on Pi 0.99+, so every loader in the process agrees. */
 export declare function setPiMcpConfigEnabled(enabled: boolean): void;
-/** @internal */
+/** Whether the extension enabled Pi-native mcp.json compatibility for this process. */
 export declare function isPiMcpConfigEnabled(): boolean;
 export declare function getLegacyMcpMigrationNotices(cwd?: string, overridePath?: string): string[];
 export declare function getSharedConfigPath(target: SharedConfigTarget, cwd?: string): string;
