@@ -1,6 +1,6 @@
 {
   "name": "pi-mcp-adapter",
-  "version": "5.3.2-kimchi.6",
+  "version": "5.3.2-kimchi.7",
   "description": "MCP (Model Context Protocol) adapter extension for Pi coding agent",
   "type": "module",
   "types": "./index.ts",
@@ -51,7 +51,6 @@
   },
   "scripts": {
     "build:public": "tsc -p tsconfig.public.json",
-    "prepack": "npm run build:public",
     "typecheck": "tsc --noEmit",
     "test": "node test-runner.mjs",
     "test:vitest": "vitest run",
