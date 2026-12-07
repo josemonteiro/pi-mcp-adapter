@@ -1178,6 +1178,8 @@ function installMcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions) {
           ? { initialRuntimeDiscoveryTimeoutMs: options.initialRuntimeDiscoveryTimeoutMs }
           : {}),
         ...(options.startupDiscovery !== undefined ? { startupDiscovery: options.startupDiscovery } : {}),
+        ...(options.externalCatalogs !== undefined ? { externalCatalogs: options.externalCatalogs } : {}),
+        ...(options.serverPriority !== undefined ? { serverPriority: options.serverPriority } : {}),
         oauthRuntime,
         excludeProjectServers,
         // Pi awaits session_start handlers in order. Returning before the approval
