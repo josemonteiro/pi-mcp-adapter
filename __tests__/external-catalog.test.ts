@@ -87,7 +87,7 @@ describe("external MCP catalogs", () => {
 		);
 		panel.handleInput("\u001b[B");
 		panel.handleInput("\x01");
-		await vi.waitFor(() => expect(authenticateExternal).toHaveBeenCalledWith("gateway", "issues"));
+		await vi.waitFor(() => expect(authenticateExternal).toHaveBeenCalledWith("gateway", "issues", expect.any(AbortSignal)));
 		await vi.waitFor(() => expect(render(panel)).toContain("connected"));
 		panel.dispose();
 	});

@@ -508,6 +508,7 @@ class McpPanel {
   private importNotice: string | null = null;
   private authNotice: string | null = null;
   private authInFlight: string | null = null;
+  private authAbort: AbortController | null = null;
   private piSignInsImported = false;
   private inactivityTimeout: ReturnType<typeof setTimeout> | null = null;
   private visibleItems: VisibleItem[] = [];
@@ -640,6 +641,8 @@ class McpPanel {
       clearTimeout(this.inactivityTimeout);
       this.inactivityTimeout = null;
     }
+    this.authAbort?.abort();
+    this.authAbort = null;
   }
 
   private buildExternalServer(catalog: McpExternalCatalogSnapshot, entry: McpExternalCatalogEntry): ServerState {
@@ -1014,14 +1017,17 @@ class McpPanel {
       return;
     }
     const authKey = server.authKey ?? server.name;
+    const controller = new AbortController();
+    this.authAbort = controller;
     this.authInFlight = authKey;
     this.authNotice = `Authenticating ${name}...`;
     this.tui.requestRender();
     try {
-      const result = await this.callbacks.authenticateExternal(server.externalCatalogId, server.externalEntryId);
+      const result = await this.callbacks.authenticateExternal(server.externalCatalogId, server.externalEntryId, controller.signal);
       if (result.ok) {
         if (result.entries) this.applyExternalEntries(server, result.entries);
-        this.authNotice = `OAuth finished for ${name}.`;
+        const notice = result.notice ? ` ${sanitizeDisplayText(result.notice)}` : "";
+        this.authNotice = `OAuth finished for ${name}.${notice}`;
       } else {
         const message = sanitizeDisplayText(result.message ?? "");
         this.authNotice = `OAuth failed for ${name}${message ? `: ${message}` : "."}`;
@@ -1030,6 +1036,7 @@ class McpPanel {
       const message = sanitizeDisplayText(error instanceof Error ? error.message : String(error));
       this.authNotice = `OAuth failed for ${name}: ${message}`;
     } finally {
+      if (this.authAbort === controller) this.authAbort = null;
       if (this.authInFlight === authKey) this.authInFlight = null;
       this.tui.requestRender();
     }
@@ -1069,11 +1076,13 @@ class McpPanel {
       return;
     }
     const authKey = server.authKey ?? server.name;
+    const controller = new AbortController();
+    this.authAbort = controller;
     this.authInFlight = authKey;
     this.authNotice = `Disconnecting ${name}...`;
     this.tui.requestRender();
     try {
-      const result = await this.callbacks.disconnectExternal(server.externalCatalogId, server.externalEntryId);
+      const result = await this.callbacks.disconnectExternal(server.externalCatalogId, server.externalEntryId, controller.signal);
       if (result.ok) {
         if (result.entries) this.applyExternalEntries(server, result.entries);
         this.authNotice = `Disconnected ${name}. Local access was removed; the provider grant may remain.`;
@@ -1085,6 +1094,7 @@ class McpPanel {
       const message = sanitizeDisplayText(error instanceof Error ? error.message : String(error));
       this.authNotice = `Disconnect failed for ${name}: ${message}`;
     } finally {
+      if (this.authAbort === controller) this.authAbort = null;
       if (this.authInFlight === authKey) this.authInFlight = null;
       this.tui.requestRender();
     }

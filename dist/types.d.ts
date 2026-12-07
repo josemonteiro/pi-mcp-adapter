@@ -553,13 +553,19 @@ export interface McpExternalCatalogProvider {
     id: string;
     title: string;
     load(): Promise<McpExternalCatalogEntry[]>;
-    authenticate?(entryId: string): Promise<McpExternalCatalogEntry[]>;
-    disconnect?(entryId: string): Promise<McpExternalCatalogEntry[]>;
+    authenticate?(entryId: string, options?: {
+        signal?: AbortSignal;
+    }): Promise<McpExternalAuthResult>;
+    disconnect?(entryId: string, options?: {
+        signal?: AbortSignal;
+    }): Promise<McpExternalAuthResult>;
     refresh?(entryId?: string): Promise<McpExternalCatalogEntry[]>;
 }
 export interface McpExternalAuthResult {
     ok: boolean;
     message?: string;
+    /** Non-fatal follow-up shown after a successful action (e.g. refresh failed). */
+    notice?: string;
     entries?: McpExternalCatalogEntry[];
 }
 export interface McpAdapterOptions {
@@ -720,8 +726,8 @@ export interface McpPanelCallbacks {
     };
     /** Host-provided catalogs, rendered read-only alongside configured servers. */
     externalCatalogs?: McpExternalCatalogSnapshot[];
-    authenticateExternal?: (catalogId: string, entryId: string) => Promise<McpExternalAuthResult>;
-    disconnectExternal?: (catalogId: string, entryId: string) => Promise<McpExternalAuthResult>;
+    authenticateExternal?: (catalogId: string, entryId: string, signal?: AbortSignal) => Promise<McpExternalAuthResult>;
+    disconnectExternal?: (catalogId: string, entryId: string, signal?: AbortSignal) => Promise<McpExternalAuthResult>;
     refreshExternalCatalog?: (catalogId: string, entryId?: string) => Promise<McpExternalCatalogSnapshot | undefined>;
 }
 export interface McpPanelResult {

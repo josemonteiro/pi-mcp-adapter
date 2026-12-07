@@ -178,13 +178,14 @@ async function runExternalAuthAction(
   action: "authenticate" | "disconnect",
   catalogId: string,
   entryId: string,
+  signal?: AbortSignal,
 ): Promise<McpExternalAuthResult> {
   const provider = findExternalProvider(state, catalogId);
   if (!provider) return { ok: false, message: "This catalog is no longer available." };
   const run = provider[action];
   if (!run) return { ok: false, message: `This catalog does not support ${action}.` };
   try {
-    return { ok: true, entries: await run.call(provider, entryId) };
+    return await run.call(provider, entryId, { signal });
   } catch (error) {
     return { ok: false, message: sanitizeTerminalText(formatTerminalError(error)) };
   }
@@ -860,8 +861,8 @@ function buildMcpPanelCallbacks(
       return withSessionMetadata(loadMetadataCache(), state.config, state.sessionMetadata)?.servers?.[serverName] ?? null;
     },
     ...(externalCatalogs !== undefined ? { externalCatalogs } : {}),
-    authenticateExternal: (catalogId, entryId) => runExternalAuthAction(state, "authenticate", catalogId, entryId),
-    disconnectExternal: (catalogId, entryId) => runExternalAuthAction(state, "disconnect", catalogId, entryId),
+    authenticateExternal: (catalogId, entryId, signal) => runExternalAuthAction(state, "authenticate", catalogId, entryId, signal),
+    disconnectExternal: (catalogId, entryId, signal) => runExternalAuthAction(state, "disconnect", catalogId, entryId, signal),
     refreshExternalCatalog: (catalogId, entryId) => refreshExternalCatalog(state, catalogId, entryId),
   };
 }
