@@ -185,7 +185,7 @@ async function runExternalAuthAction(
   const run = provider[action];
   if (!run) return { ok: false, message: `This catalog does not support ${action}.` };
   try {
-    return await run.call(provider, entryId, { signal });
+    return await run.call(provider, entryId, signal ? { signal } : {});
   } catch (error) {
     return { ok: false, message: sanitizeTerminalText(formatTerminalError(error)) };
   }
@@ -293,7 +293,11 @@ export async function showStatus(state: McpExtensionState, ctx: ExtensionContext
       const toolSuffix = toolNames.length > 0
         ? ` (${toolNames.length} tools: ${shownTools}${toolNames.length > 5 ? ", …" : ""})`
         : " (0 tools)";
-      const detail = entry.errorMessage ? ` — ${sanitizeTerminalText(entry.errorMessage)}` : "";
+      const detailText = [
+        entry.details ? sanitizeTerminalText(entry.details) : "",
+        entry.errorMessage ? sanitizeTerminalText(entry.errorMessage) : "",
+      ].filter(Boolean).join(" — ");
+      const detail = detailText ? ` — ${detailText}` : "";
       lines.push(`${icon} ${sanitizeTerminalText(entry.name)}: ${sanitizeTerminalText(status)}${toolSuffix}${detail}`);
     }
   }
@@ -1002,18 +1006,40 @@ async function openMcpAuthFallback(
   const oauthServers = Object.entries(config.mcpServers).filter(
     ([, definition]) => !isServerDisabled(definition) && supportsOAuth(definition),
   );
-  if (oauthServers.length === 0) {
+  const externalCatalogs = await loadExternalCatalogs(state);
+  const externalChoices = externalCatalogs.flatMap((catalog) =>
+    catalog.entries
+      .filter((entry) => entry.canAuthenticate)
+      .map((entry) => ({ label: `${catalog.title}: ${entry.name}`, catalogId: catalog.id, entryId: entry.id })),
+  );
+  if (oauthServers.length === 0 && externalChoices.length === 0) {
     ctx.ui.notify("No OAuth-capable MCP servers are configured.", "warning");
     return { configChanged: false };
   }
 
   const names = oauthServers.map(([name]) => name);
-  let serverName: string | undefined = names[0];
-  if (names.length > 1) {
-    serverName = await ctx.ui.select("Select an OAuth MCP server to authenticate", names);
+  const labels = [...names, ...externalChoices.map((choice) => choice.label)];
+  let selectedIndex = 0;
+  if (labels.length > 1) {
+    const selected = await ctx.ui.select("Select an OAuth MCP server to authenticate", labels);
+    if (!selected) return { configChanged: false };
+    selectedIndex = labels.indexOf(selected);
+    if (selectedIndex < 0) return { configChanged: false };
   }
-  if (!serverName) return { configChanged: false };
 
+  if (selectedIndex >= names.length) {
+    const choice = externalChoices[selectedIndex - names.length]!;
+    const result = await runExternalAuthAction(state, "authenticate", choice.catalogId, choice.entryId, ctx.signal);
+    if (result.ok) {
+      const notice = result.notice ? ` ${result.notice}` : "";
+      ctx.ui.notify(`OAuth finished for ${choice.label}.${notice}`, "info");
+    } else {
+      ctx.ui.notify(`OAuth failed for ${choice.label}${result.message ? `: ${result.message}` : "."}`, "error");
+    }
+    return { configChanged: false };
+  }
+
+  const serverName = names[selectedIndex]!;
   const result = await authenticateServer(serverName, config, ctx, state.owner?.signal, state.oauthRuntime);
   if (result.ok) {
     await reconnectServer(state, ctx, serverName);

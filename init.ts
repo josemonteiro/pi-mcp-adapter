@@ -333,7 +333,12 @@ export async function initializeMcp(
     // servers without runtime registration or persistence.
     const runtimeDiscoveryServer = options.initialRuntimeServers?.[name] !== undefined;
     const startupDiscoveryServer = startupDiscoveryNames.has(name);
-    const forceDiscovery = runtimeDiscoveryServer || startupDiscoveryServer;
+    const hasUsableCachedCatalog = cachedEntry !== undefined
+      && isServerCacheValid(cachedEntry, definition)
+      && ((cachedEntry.tools?.length ?? 0) > 0
+        || (cachedEntry.resources?.length ?? 0) > 0
+        || (cachedEntry.prompts?.length ?? 0) > 0);
+    const forceDiscovery = runtimeDiscoveryServer || (startupDiscoveryServer && !hasUsableCachedCatalog);
     if (cachedEntry && isServerCacheValid(cachedEntry, definition) && !forceDiscovery) {
       const hasToolFilters =
         (Array.isArray(definition.includeTools) && definition.includeTools.length > 0) ||

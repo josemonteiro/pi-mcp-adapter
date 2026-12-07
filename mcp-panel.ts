@@ -656,7 +656,7 @@ class McpPanel {
     }));
     return {
       name: entry.name,
-      summary: entry.description,
+      summary: [entry.description, entry.details].filter(Boolean).join(" · ") || undefined,
       expanded: false,
       source: "external",
       externalCatalogId: catalog.id,

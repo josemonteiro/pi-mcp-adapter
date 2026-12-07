@@ -747,6 +747,8 @@ export interface McpExternalCatalogEntry {
   statusLabel?: string;
   /** Optional error detail for status=error/unavailable. */
   errorMessage?: string;
+  /** Optional secondary detail shown with the entry (policy, hints). */
+  details?: string;
   tools: McpExternalTool[];
   canAuthenticate?: boolean;
   canDisconnect?: boolean;
