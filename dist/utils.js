@@ -1,7 +1,8 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import crossSpawn from "cross-spawn";
 import stripJsonComments from "strip-json-comments";
 export function stripUtf8Bom(raw) {
     return raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
@@ -45,6 +46,29 @@ export function stableStringify(value) {
     const object = value;
     return `{${Object.keys(object).sort().map(key => `${JSON.stringify(key)}:${stableStringify(object[key])}`).join(",")}}`;
 }
+// Return once a launcher has had time to reject its target; a persistent process may be the browser.
+const LAUNCH_EXIT_WINDOW_MS = 1000;
+function execWindowsOpen(target, browser, signal) {
+    const command = browser ?? "rundll32";
+    // Do not use cmd /c start: cmd.exe re-parses &, | and ^ in server-supplied URLs as commands.
+    const args = browser ? [target] : ["url.dll,FileProtocolHandler", target];
+    // Node requires cmd.exe for batch files; cross-spawn keeps each URL in one argument.
+    const execute = browser && /\.(?:bat|cmd)$/i.test(browser) ? crossSpawn : spawn;
+    return new Promise((resolve, reject) => {
+        const child = execute(command, args, { stdio: "ignore", detached: true, ...(signal ? { signal } : {}) });
+        child.unref();
+        const exitWindow = setTimeout(() => resolve({ code: 0, stderr: "" }), LAUNCH_EXIT_WINDOW_MS);
+        exitWindow.unref();
+        child.once("error", (error) => {
+            clearTimeout(exitWindow);
+            reject(error);
+        });
+        child.once("exit", (code, terminationSignal) => {
+            clearTimeout(exitWindow);
+            resolve({ code: code ?? 1, stderr: terminationSignal ? `Terminated by ${terminationSignal}` : "" });
+        });
+    });
+}
 async function execOpen(pi, target, browser, signal) {
     const os = platform();
     if (os === "darwin") {
@@ -58,15 +82,17 @@ async function execOpen(pi, target, browser, signal) {
         return pi.exec("open", [target], signal ? { signal } : {});
     }
     if (os === "win32") {
-        return browser
-            ? pi.exec("cmd", ["/c", "start", "", browser, target], signal ? { signal } : {})
-            : pi.exec("cmd", ["/c", "start", "", target], signal ? { signal } : {});
+        return execWindowsOpen(target, browser, signal);
     }
     return browser
         ? pi.exec(browser, [target], signal ? { signal } : {})
         : pi.exec("xdg-open", [target], signal ? { signal } : {});
 }
 export async function openUrl(pi, url, browser, signal) {
+    const { protocol } = new URL(url);
+    if (protocol !== "http:" && protocol !== "https:") {
+        throw new Error(`Refusing to open a ${protocol} URL; only http and https URLs are opened`);
+    }
     const result = await execOpen(pi, url, browser, signal);
     if (result.code !== 0) {
         throw new Error(result.stderr || `Failed to open browser (exit code ${result.code})`);

@@ -1,4 +1,5 @@
 export declare function getConfigDirName(): string;
+export declare function getMcpProjectConfigDirName(): string;
 export declare function getAgentDir(): string;
 export declare function getAgentPath(...segments: string[]): string;
 export declare function getAppName(): string;

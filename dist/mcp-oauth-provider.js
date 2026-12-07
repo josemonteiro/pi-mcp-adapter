@@ -89,6 +89,14 @@ export function getOAuthCallbackPath() {
 export function setOAuthCallbackPath(path) {
     oauthCallbackPath = path.startsWith("/") ? path : `/${path}`;
 }
+// Kimchi: host hook applied to every authorize URL after the server's own
+// authorizationParams, so a host only fills in what config left unset. Receives the discovery state saved for this flow, so a
+// host can add offline-access request parameters without network calls.
+// Removal: upstream first-class offline-access support.
+let authorizationUrlTransform = (url) => url;
+export function setAuthorizationUrlTransform(transform) {
+    authorizationUrlTransform = transform;
+}
 const reservedAuthorizationParams = new Set([
     "client_id",
     "code_challenge",
@@ -323,7 +331,10 @@ export class McpOAuthProvider {
                 : undefined;
             if (issuer && (storedClient?.issuer !== issuer || storedClient.configPreRegistered !== true)) {
                 this.throwIfInactive();
-                updateClientInfo(this.serverName, { clientId: this.config.clientId, issuer, configPreRegistered: true }, this.serverUrl, this.storageOptions);
+                // Preserve the stored registration's redirect URIs: pre-registered
+                // clients must keep receiving the URI their registration was created
+                // with (see the stored-redirect-URI-reuse note in mcp-auth-flow).
+                updateClientInfo(this.serverName, { clientId: this.config.clientId, issuer, configPreRegistered: true, ...(storedClient?.redirectUris !== undefined ? { redirectUris: storedClient.redirectUris } : {}) }, this.serverUrl, this.storageOptions);
             }
             const clientSecret = this.config.clientSecret?.startsWith("!")
                 ? resolveCommandSecret(this.config.clientSecret, `MCP server "${this.serverName}" OAuth clientSecret`)
@@ -516,7 +527,7 @@ export class McpOAuthProvider {
             throw new UnauthorizedError(`Re-authentication required for MCP server: ${this.serverName}`);
         }
         // URL is passed to callback, not logged (may contain sensitive params)
-        await this.callbacks.onRedirect(addAuthorizationParams(authorizationUrl, this.config.authorizationParams));
+        await this.callbacks.onRedirect(authorizationUrlTransform(addAuthorizationParams(authorizationUrl, this.config.authorizationParams), this.flowDiscoveryState));
     }
     /**
      * Save the PKCE code verifier.
@@ -629,6 +640,16 @@ export class McpOAuthProvider {
                 this.flowDiscoveryState = undefined;
                 break;
         }
+    }
+    /**
+     * True when the SDK orchestrator's recovery path invalidated the stored
+     * tokens through this provider — i.e. a recoverable OAuth error from the
+     * invalid_grant family occurred and a fresh authorization was attempted.
+     * Polling shared storage for a token another session rotated is only
+     * useful then; unrelated failures must not pay the poll delay.
+     */
+    tokensInvalidatedByRecovery() {
+        return this.invalidatedAccessToken !== undefined;
     }
     /**
      * Adds configured authorization-code scope without replacing the SDK's

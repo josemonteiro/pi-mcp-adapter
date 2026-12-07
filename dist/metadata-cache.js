@@ -4,10 +4,9 @@ import { dirname } from "node:path";
 import { getAgentPath } from "./agent-dir.js";
 import { createHash } from "node:crypto";
 import { isBuiltInAgentPlugin } from "./agent-plugin-provenance.js";
-import { getToolUiResourceUri } from "./ui-app-bridge-helpers.js";
 import { createToolSelectorCandidateIndex, formatPromptCommandName, formatToolName, getToolNameCandidates, isServerDisabled, isToolAllowed, resolveToolPrefix, resolveUniqueNameOwnership } from "./types.js";
 import { resourceNameToToolName } from "./resource-tools.js";
-import { extractToolAnnotations, extractToolUiStreamMode, interpolateEnvRecord, interpolateEnvVars, resolveBearerToken, resolveConfigPath, resolveServerUrl, stableStringify, } from "./utils.js";
+import { extractToolAnnotations, interpolateEnvRecord, interpolateEnvVars, resolveBearerToken, resolveConfigPath, resolveServerUrl, stableStringify, } from "./utils.js";
 import { extractUiToolVisibility, isUiToolVisibleToModel } from "./ui-tool-visibility.js";
 const CACHE_VERSION = 1;
 export function getMetadataCachePath() {
@@ -271,9 +270,9 @@ export function reconstructToolMetadata(serverName, entry, prefix, definition, c
             description: tool.description ?? "",
             ...(tool.inputSchema !== undefined ? { inputSchema: tool.inputSchema } : {}),
             ...(tool.outputSchema !== undefined ? { outputSchema: tool.outputSchema } : {}),
-            ...(tool.uiResourceUri !== undefined ? { uiResourceUri: tool.uiResourceUri } : {}),
+            // Host MCP UI disable: cached UI metadata never reconstructs into
+            // tool metadata. Remove when the harness supports MCP Apps.
             ...(tool.uiVisibility !== undefined ? { uiVisibility: tool.uiVisibility } : {}),
-            ...(tool.uiStreamMode !== undefined ? { uiStreamMode: tool.uiStreamMode } : {}),
             ...(annotations !== undefined ? { annotations } : {}),
         });
     }
@@ -320,21 +319,19 @@ export function createCachedToolSelectorCandidateIndex(configuredServers, cache,
     return createToolSelectorCandidateIndex(candidates);
 }
 export function serializeTools(tools) {
+    // Host MCP UI disable: UI resource metadata is never persisted. Remove
+    // when the harness supports MCP Apps.
     return tools
         .filter(t => t?.name)
         .map(t => {
-        const uiResourceUri = tryGetToolUiResourceUri(t);
         const uiVisibility = extractUiToolVisibility(t._meta);
-        const uiStreamMode = extractToolUiStreamMode(t._meta);
         const annotations = extractToolAnnotations(t.annotations);
         return {
             name: t.name,
             ...(t.description !== undefined ? { description: t.description } : {}),
             ...(t.inputSchema !== undefined ? { inputSchema: t.inputSchema } : {}),
             ...(t.outputSchema !== undefined ? { outputSchema: t.outputSchema } : {}),
-            ...(uiResourceUri !== undefined ? { uiResourceUri } : {}),
             ...(uiVisibility !== undefined ? { uiVisibility } : {}),
-            ...(uiStreamMode !== undefined ? { uiStreamMode } : {}),
             ...(annotations !== undefined ? { annotations } : {}),
         };
     });
@@ -385,13 +382,5 @@ export function reconstructPromptMetadata(serverName, prompts, prefix, definitio
             arguments: args,
         };
     });
-}
-function tryGetToolUiResourceUri(tool) {
-    try {
-        return getToolUiResourceUri({ _meta: tool._meta });
-    }
-    catch {
-        return undefined;
-    }
 }
 //# sourceMappingURL=metadata-cache.js.map

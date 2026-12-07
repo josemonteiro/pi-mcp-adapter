@@ -3,11 +3,11 @@
  *
  * High-level OAuth flow management using the MCP SDK's built-in auth functions.
  */
-import { auth as runSdkAuth, extractWWWAuthenticateParams, LATEST_PROTOCOL_VERSION, RegistrationRejectedError, UnauthorizedError, validateClientMetadataUrl, } from "@modelcontextprotocol/client";
+import { auth as runSdkAuth, extractWWWAuthenticateParams, LATEST_PROTOCOL_VERSION, OAuthError, OAuthErrorCode, RegistrationRejectedError, UnauthorizedError, validateClientMetadataUrl, } from "@modelcontextprotocol/client";
 import open from "open";
-import { getOAuthCallbackPort, McpOAuthProvider, } from "./mcp-oauth-provider.js";
+import { DEFAULT_OAUTH_CALLBACK_PATH, getConfiguredOAuthCallbackPort, getOAuthCallbackPort, McpOAuthProvider, } from "./mcp-oauth-provider.js";
 import { ensureCallbackServer, waitForCallback, cancelPendingCallback, stopCallbackServer, stopCallbackServerIfIdle, releaseCallbackServer, } from "./mcp-callback-server.js";
-import { getAuthForUrl, getAuthEntry, clearAllCredentials, clearClientInfo, clearCodeVerifier, getOAuthState, clearOAuthState, getAuthBaseDir, beginOAuthRevocation, captureOAuthAuthority, OAuthCredentialStoreError, } from "./mcp-auth.js";
+import { getAuthForUrl, getAuthEntry, clearAllCredentials, clearClientInfo, clearCodeVerifier, getOAuthState, clearOAuthState, getAuthBaseDir, beginOAuthRevocation, captureOAuthAuthority, invalidateAuthEntryCache, OAuthCredentialStoreError, } from "./mcp-auth.js";
 import { isServerDisabled } from "./types.js";
 import { formatTerminalError, interpolateEnvVars } from "./utils.js";
 import { createOAuthFetch, oauthHeaderResolver, resolveOAuthHeaders } from "./mcp-auth-fetch.js";
@@ -254,7 +254,7 @@ async function probeAuthDiscovery(serverUrl, definition, signal) {
                 params: {
                     protocolVersion: LATEST_PROTOCOL_VERSION,
                     capabilities: {},
-                    clientInfo: { name: "pi-mcp-adapter", version: "2.11.0" },
+                    clientInfo: { name: "pi-mcp-adapter", version: "5.3.2" },
                 },
             }),
             ...(discoverySignal ? { signal: discoverySignal } : {}),
@@ -399,6 +399,42 @@ export async function startAuth(serverName, serverUrl, definition, options = {},
     if (existingPendingAuth?.serverUrl === serverUrl) {
         existingPendingAuth.authority();
         return { authorizationUrl: existingPendingAuth.authorizationUrl };
+    }
+    // Pre-registered clients must receive the redirect URI their registration was
+    // created with. The default loopback host changed from localhost to 127.0.0.1
+    // (upstream PR #712), so a registration stored by an earlier version now
+    // mismatches what servers such as Google pre-registered (Error 400:
+    // redirect_uri_mismatch). When the server is configured with a fixed
+    // clientId, reuse the stored registration's first redirect URI, or default to
+    // the localhost callback when nothing usable is stored; clients that register
+    // dynamically re-register instead and keep upstream's 127.0.0.1 default.
+    // Tracking: upstream issue pending at https://github.com/nicobailon/pi-mcp-adapter
+    // — remove when upstream prefers the stored registration's redirect URIs.
+    if (config.redirectUri === undefined && config.clientId !== undefined) {
+        let storedRedirectUri;
+        try {
+            const storedForRedirect = await getAuthForUrl(serverName, serverUrl, authStorageOptions);
+            // Only the registration for THIS client may donate its redirect URI; a
+            // stale registration from a different client would send a URI the
+            // server never registered.
+            if (storedForRedirect?.clientInfo?.clientId !== config.clientId) throw new Error("stored client registration does not match the configured clientId");
+            const storedRedirectUris = storedForRedirect?.clientInfo?.redirectUris;
+            const candidate = Array.isArray(storedRedirectUris) ? storedRedirectUris[0] : undefined;
+            if (typeof candidate === "string" && candidate.length > 0) {
+                parseOAuthRedirectUri(candidate);
+                storedRedirectUri = candidate;
+            }
+        }
+        catch {
+            // Best effort: fall back to the default redirect URI below.
+        }
+        authority();
+        throwIfAborted(signal);
+        // No usable stored URI: a fixed-client registration predates this adapter's
+        // 127.0.0.1 default and typically lists only the localhost callback, so
+        // send that instead (what adapter 2.x sent). Use the configured port, not
+        // the currently bound one, which other flows rebind (setOAuthCallbackPort).
+        config.redirectUri = storedRedirectUri ?? `http://localhost:${getConfiguredOAuthCallbackPort()}${DEFAULT_OAUTH_CALLBACK_PATH}`;
     }
     const redirectTarget = config.redirectUri !== undefined ? parseOAuthRedirectUri(config.redirectUri) : undefined;
     const manualRedirect = redirectTarget?.mode === "manual";
@@ -927,6 +963,40 @@ export async function authenticate(serverName, serverUrl, definition, options = 
         }
     }
 }
+/** Upper bound on refresh attempts when the shared store keeps advancing
+ * under this session (chained rotations); each retry is only issued when the
+ * poll found a token different from the last one presented, so a genuinely
+ * revoked token can never loop here. */
+const ROTATION_RECOVERY_MAX_ATTEMPTS = 4;
+/** Rotation-recovery diagnostics are silent by default: recovery is a normal,
+ * silent operation and its rare misses are captured for bug reports by
+ * setting PI_MCP_ADAPTER_DEBUG_AUTH=1 rather than shown to the user. */
+const authRecoveryDebug = process.env.PI_MCP_ADAPTER_DEBUG_AUTH === "1";
+function authRecoveryLog(message) {
+    if (authRecoveryDebug)
+        console.log(message);
+}
+/**
+ * Poll shared credential storage for a refresh token rotated by another
+ * session (single-use refresh tokens retire the presented one on each
+ * grant). Returns the rotated entry, or undefined when nothing changed
+ * before the deadline. Always performs at least one read, even when the
+ * deadline has already passed: a winning write that landed just after a
+ * previous poll's window is caught by the next call instead of costing a
+ * re-auth.
+ */
+async function pollForRotatedToken(serverName, serverUrl, presentedRefreshToken, authStorageOptions) {
+    const pollDeadline = Date.now() + 1_500;
+    for (;;) {
+        invalidateAuthEntryCache(serverName);
+        const fresh = await getAuthForUrl(serverName, serverUrl, authStorageOptions);
+        if (fresh?.tokens?.refreshToken !== undefined && fresh.tokens.refreshToken !== presentedRefreshToken)
+            return fresh;
+        if (Date.now() >= pollDeadline)
+            return undefined;
+        await new Promise((resolvePoll) => setTimeout(resolvePoll, 100));
+    }
+}
 /**
  * Get a valid access token for a server, refreshing if necessary.
  *
@@ -956,12 +1026,21 @@ export async function getValidToken(serverName, serverUrl, options = {}) {
     }
     if (expired === true && entry.tokens.refreshToken) {
         console.log(`MCP Auth: Token expired for ${serverName}, attempting refresh`);
-        try {
-            const config = options.definition ? extractOAuthConfig(options.definition) : {};
-            const fetchFn = createOAuthFetch(serverUrl, pluginAwareOAuthHeaders(options.definition), signal);
-            authority();
+        // Updated to each adopted token: the retry only continues while the
+        // shared store keeps advancing past what this session last presented.
+        let presentedRefreshToken = entry.tokens.refreshToken
+        // Another session may have rotated the stored refresh token while this
+        // process held a cached entry; the SDK must read the current token from
+        // shared storage, not a retired one from this process's cache.
+        invalidateAuthEntryCache(serverName);
+        const config = options.definition ? extractOAuthConfig(options.definition) : {};
+        const fetchFn = createOAuthFetch(serverUrl, pluginAwareOAuthHeaders(options.definition), signal);
+        // On invalid_grant the stored token may have been rotated concurrently
+        // after this read; retry once from shared storage before pushing the
+        // session into a needless full re-auth.
+        for (let refreshAttempt = 1; refreshAttempt <= ROTATION_RECOVERY_MAX_ATTEMPTS; refreshAttempt++) {
             const authProvider = new McpOAuthProvider(serverName, serverUrl, config, {
-                onRedirect: async () => { },
+                onRedirect: async () => {},
             }, authStorageOptions, runtime.signal, undefined, authority);
             try {
                 authProvider.setAuthFetch(fetchFn);
@@ -984,6 +1063,22 @@ export async function getValidToken(serverName, serverUrl, options = {}) {
                 authority();
                 throwIfAborted(signal);
                 if (result !== "AUTHORIZED") {
+                    // The SDK falls back to a fresh authorization flow when a refresh grant
+                    // is rejected invalid_grant; a rotated token from another session may
+                    // already be in shared storage — poll for it and retry while the store
+                    // keeps advancing. The rejected-grant signal gates the poll: this
+                    // fallback is also reached for network and server errors the SDK
+                    // swallowed, where no rotation can have occurred and the poll would
+                    // only delay the failure — those fail fast.
+                    if (authProvider.tokensInvalidatedByRecovery()) {
+                        const adopted = (await pollForRotatedToken(serverName, serverUrl, presentedRefreshToken, authStorageOptions))?.tokens?.refreshToken;
+                        if (adopted !== undefined) {
+                            authRecoveryLog(`MCP Auth: Refresh token for ${serverName} was rotated by another session; retrying with the shared token`);
+                            presentedRefreshToken = adopted;
+                            continue;
+                        }
+                        authRecoveryLog(`MCP Auth: refresh token for ${serverName} was rejected but no rotated token appeared in shared storage; re-auth required`);
+                    }
                     return null;
                 }
                 const refreshed = await getAuthForUrl(serverName, serverUrl, authStorageOptions);
@@ -991,16 +1086,37 @@ export async function getValidToken(serverName, serverUrl, options = {}) {
                 throwIfAborted(signal);
                 return refreshed?.tokens ?? null;
             }
+            catch (error) {
+                if (isAbortError(error, signal) || error instanceof OAuthCredentialStoreError)
+                    throw error;
+                // Gate on a rejected grant: either the error itself is an invalid_grant
+                // OAuthError (SDK variants that do not wrap it), or the SDK orchestrator
+                // already consumed that error, invalidated the stored tokens, and
+                // surfaced the recovery retry's own failure — the provider records the
+                // invalidation. Unrelated failures (network, aborts) fail fast instead
+                // of paying the shared-storage poll.
+                if (error instanceof OAuthError && error.code === OAuthErrorCode.InvalidGrant
+                    || authProvider.tokensInvalidatedByRecovery()) {
+                    const adopted = (await pollForRotatedToken(serverName, serverUrl, presentedRefreshToken, authStorageOptions))?.tokens?.refreshToken;
+                    if (adopted !== undefined) {
+                        authRecoveryLog(`MCP Auth: Refresh token for ${serverName} was rotated by another session; retrying with the shared token`);
+                        presentedRefreshToken = adopted;
+                        continue;
+                    }
+                    authRecoveryLog(`MCP Auth: refresh token for ${serverName} was rejected but no rotated token appeared in shared storage; re-auth required`);
+                }
+                console.error(`MCP Auth: Token refresh failed for ${serverName}`);
+                return null;
+            }
             finally {
                 authProvider.deactivate();
             }
         }
-        catch (error) {
-            if (isAbortError(error, signal) || error instanceof OAuthCredentialStoreError)
-                throw error;
-            console.error(`MCP Auth: Token refresh failed for ${serverName}`);
-            return null;
-        }
+        // Reachable only when every attempt adopted a newer token and the cap
+        // exhausted: the shared token is rotating faster than this session can
+        // adopt it. Debug-only like the other recovery diagnostics.
+        authRecoveryLog(`MCP Auth: refresh token for ${serverName} kept rotating under this session; re-auth required after ${ROTATION_RECOVERY_MAX_ATTEMPTS} attempts`);
+        return null;
     }
     authority();
     return null;

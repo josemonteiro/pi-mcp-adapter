@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import stripJsonComments from "strip-json-comments";
-import { getAgentPath, getConfigDirName } from "./agent-dir.js";
+import { getAgentPath, getMcpProjectConfigDirName } from "./agent-dir.js";
 import { getAgentPluginSummaries, loadAgentPluginConfigs } from "./agent-plugin-loader.js";
 import { cloneBuiltInAgentPluginEntry, isBuiltInAgentPlugin, mergeBuiltInAgentPluginEntries } from "./agent-plugin-provenance.js";
 import { loadClaudePluginBundles } from "./claude-plugin-loader.js";
@@ -130,10 +130,10 @@ export function getProjectConfigPath(cwd = process.cwd()) {
     return resolve(cwd, PROJECT_CONFIG_NAME);
 }
 export function getProjectPiConfigPath(cwd = process.cwd()) {
-    return resolve(cwd, getConfigDirName(), ADAPTER_CONFIG_NAME);
+    return resolve(cwd, getMcpProjectConfigDirName(), ADAPTER_CONFIG_NAME);
 }
 export function getProjectPiMcpConfigPath(cwd = process.cwd()) {
-    return resolve(cwd, getConfigDirName(), PI_MCP_CONFIG_NAME);
+    return resolve(cwd, getMcpProjectConfigDirName(), PI_MCP_CONFIG_NAME);
 }
 let piMcpConfigEnabled = false;
 /** @internal Set once by the extension on Pi 0.99+, so every loader in the process agrees. */
@@ -210,16 +210,10 @@ function getDroppedCredentialNotices(cwd, overridePath) {
     let servers = host.config.mcpServers;
     let files = credentialFiles(servers, hostFile);
     const sourceSpecs = getConfigSources(overridePath, cwd);
-    const piProjectSource = sourceSpecs.find((source) => source.id === "pi-mcp-project");
-    const piProjectNames = Object.keys((piProjectSource && readPiMcpConfig(piProjectSource.readPath))?.mcpServers ?? {});
     for (const source of sourceSpecs) {
         const loaded = readSourceConfig(source.id, source.readPath);
         if (!loaded)
             continue;
-        if (source.id === "pi-mcp-global") {
-            for (const name of piProjectNames)
-                delete loaded.mcpServers[name];
-        }
         // The same two merges as expandImports and mergeConfigs: the file's own entries over its imports,
         // then the file over the files before it.
         const imported = expandImports({ ...loaded, mcpServers: {} }, cwd);
@@ -434,17 +428,13 @@ export function loadMcpConfigWithSources(overridePath, cwd = process.cwd()) {
         if (source.scope === "project")
             projectServers.set(name, { path: source.path });
     }
-    const piProjectSource = sourceSpecs.find((source) => source.id === "pi-mcp-project");
-    const piProjectNames = Object.keys((piProjectSource && readPiMcpConfig(piProjectSource.readPath))?.mcpServers ?? {});
     for (const source of sourceSpecs) {
         const loaded = readSourceConfig(source.id, source.readPath);
         if (!loaded)
             continue;
-        // Pi replaces a global entry that the project file redefines; mergeServerMaps would merge fields.
-        if (source.id === "pi-mcp-global") {
-            for (const name of piProjectNames)
-                delete loaded.mcpServers[name];
-        }
+        // Kimchi: the repointed mcp.json project layer MERGES with the global
+        // layer field-wise (mergeServerMaps strips credentials on endpoint
+        // changes) instead of Pi's global-entry replacement.
         const expandedImport = expandImports(loaded, cwd);
         const expanded = expandedImport.config;
         const sourceRef = { path: source.readPath };
@@ -666,14 +656,15 @@ function getConfigSources(overridePath, cwd = process.cwd()) {
     }
     const piMcpGlobalPath = getPiMcpGlobalConfigPath();
     if (piMcpConfigEnabled && piMcpGlobalPath !== userPath && !sources.some((source) => source.readPath === piMcpGlobalPath)) {
+        // Kimchi: the repointed host-dir mcp.json IS the user's adapter-format
+        // layer (2.34 semantics), so it reads/writes itself and outranks imports.
         sources.push({
             id: "pi-mcp-global",
-            label: "user-global Pi MCP",
+            label: "user-global MCP",
             readPath: piMcpGlobalPath,
-            writePath: userPath,
-            kind: "import",
-            importKind: "Pi mcp.json",
-            shared: true,
+            writePath: piMcpGlobalPath,
+            kind: "user",
+            shared: false,
             scope: "global",
         });
     }
@@ -737,15 +728,17 @@ function getConfigSources(overridePath, cwd = process.cwd()) {
         });
     }
     // Pi reads `.pi/mcp.json` only in the cwd, so it is not part of ancestor discovery.
+    // Kimchi: the repointed project mcp.json is the primary adapter-format
+    // project layer (2.34 semantics): authoritative over `.mcp.json`, written
+    // back in place, parsed with the adapter parser (settings/imports kept).
     if (piMcpConfigEnabled && projectPiMcpPath !== userPath && projectPiMcpPath !== piMcpGlobalPath) {
         sources.push({
             id: "pi-mcp-project",
-            label: "project Pi MCP",
+            label: "project MCP",
             readPath: projectPiMcpPath,
-            writePath: projectPiPath,
-            kind: "import",
-            importKind: "Pi project mcp.json",
-            shared: true,
+            writePath: projectPiMcpPath,
+            kind: "project",
+            shared: false,
             scope: "project",
         });
     }
@@ -1103,7 +1096,10 @@ function readValidatedConfig(path, label) {
     }
 }
 function isPiMcpSource(id) {
-    return id === "pi-mcp-global" || id === "pi-mcp-project";
+    // Kimchi: the repointed `mcp.json` layers are adapter-format host files,
+    // not Pi-native ones, so they go through the adapter parser.
+    void id;
+    return false;
 }
 function readSourceConfig(id, path) {
     return isPiMcpSource(id) ? readPiMcpConfig(path) : readValidatedConfig(path, `MCP config from ${path}`);
@@ -1696,7 +1692,10 @@ function setServersObject(raw, servers) {
  * writer never copies a server definition or its credentials into the file.
  */
 export function writeProjectServerDisabledOverride(overridePath, cwd, serverName, disabled) {
-    const filePath = getProjectPiConfigPath(cwd);
+    // Kimchi: write the override where the server was loaded from (provenance),
+    // falling back to the adapter-native project file for unknown servers.
+    const provenancePath = getServerProvenance(overridePath, cwd).get(serverName)?.path;
+    const filePath = provenancePath ?? getProjectPiConfigPath(cwd);
     const raw = readRawConfigObject(filePath);
     const serverKey = raw.mcpServers !== undefined ? "mcpServers" : raw["mcp-servers"] !== undefined ? "mcp-servers" : "mcpServers";
     const rawServers = raw[serverKey];

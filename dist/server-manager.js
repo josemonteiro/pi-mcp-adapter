@@ -79,8 +79,15 @@ function shouldFallbackToSse(error, definition) {
         return false;
     return error instanceof SdkHttpError && [404, 405, 406, 415].includes(error.status);
 }
-function resolveVersionNegotiation(definition) {
-    switch (definition.protocolVersion) {
+function resolveVersionNegotiation(definition, defaultProtocolVersion) {
+    // The host-level default is scoped to connectionless transports: era
+    // negotiation on stdio costs a sacrificial process spawn (the probe spends
+    // the child's one life), so stdio servers keep the legacy handshake unless
+    // the entry pins a version explicitly.
+    const requested =
+        definition.protocolVersion ??
+        (defaultProtocolVersion === "auto" && definition.url === undefined ? "legacy" : defaultProtocolVersion);
+    switch (requested) {
         case undefined:
         case "legacy":
             return undefined;
@@ -89,7 +96,7 @@ function resolveVersionNegotiation(definition) {
         case "2026-07-28":
             return { mode: { pin: "2026-07-28" } };
         default:
-            throw new Error(`Invalid MCP protocolVersion: ${String(definition.protocolVersion)}`);
+            throw new Error(`Invalid MCP protocolVersion: ${String(requested)}`);
     }
 }
 function boundedStderrChunk(chunk) {
@@ -237,9 +244,14 @@ export class McpServerManager {
     traceWriter;
     providerToken;
     stopped = false;
+    /** Host-level protocol era applied to entries without an explicit `protocolVersion`. */
+    defaultProtocolVersion;
     /** Default cwd for stdio servers without an explicit config `cwd`. */
     constructor(defaultCwd) {
         this.defaultCwd = defaultCwd;
+    }
+    setDefaultProtocolVersion(version) {
+        this.defaultProtocolVersion = version;
     }
     setSamplingConfig(config) {
         this.samplingConfig = config;
@@ -1180,7 +1192,7 @@ export class McpServerManager {
     }
     createClient(serverName, definition) {
         const capabilities = this.buildClientCapabilities(definition);
-        const versionNegotiation = resolveVersionNegotiation(definition);
+        const versionNegotiation = resolveVersionNegotiation(definition, this.defaultProtocolVersion);
         let client;
         client = new AdapterClient({ name: `pi-mcp-${serverName}`, version: "1.0.0" }, {
             jsonSchemaValidator: createJsonSchemaValidator(),
@@ -1383,7 +1395,10 @@ export class McpServerManager {
             }
             const hasImplicitStoredTokens = implicitStoredAuth?.status === "present"
                 && implicitStoredAuth.entry.tokens !== undefined;
-            if (hasImplicitStoredTokens)
+            // Explicit-OAuth connections refresh through this provider too; a token
+            // another session rotated must not be served from the stale process cache
+            // at connect time.
+            if (hasImplicitStoredTokens || definition.auth === "oauth")
                 invalidateAuthEntryCache(serverName);
             let authState = supportsOAuth(definition)
                 ? definition.auth === undefined

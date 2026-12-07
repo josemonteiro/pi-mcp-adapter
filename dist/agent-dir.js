@@ -1,9 +1,15 @@
+// Host project-path compatibility; tracking: https://github.com/nicobailon/pi-mcp-adapter/issues/491
+// Remove when upstream supports a project config directory independent of the user config directory.
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 export function getConfigDirName() {
     const configDir = readPiConfig()?.configDir;
     return typeof configDir === "string" && configDir.trim() ? configDir.trim() : ".pi";
+}
+export function getMcpProjectConfigDirName() {
+    const configDir = readPiConfig()?.mcpProjectConfigDir;
+    return typeof configDir === "string" && configDir.trim() ? configDir.trim() : getConfigDirName();
 }
 export function getAgentDir() {
     const piConfig = readPiConfig();
