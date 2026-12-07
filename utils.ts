@@ -1,8 +1,9 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
+import { spawn, spawnSync, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import crossSpawn from "cross-spawn";
 import stripJsonComments from "strip-json-comments";
 import type { McpConfig, McpToolAnnotations, ServerEntry } from "./types.ts";
 
@@ -49,6 +50,31 @@ export function stableStringify(value: unknown): string {
   return `{${Object.keys(object).sort().map(key => `${JSON.stringify(key)}:${stableStringify(object[key])}`).join(",")}}`;
 }
 
+// Return once a launcher has had time to reject its target; a persistent process may be the browser.
+const LAUNCH_EXIT_WINDOW_MS = 1000;
+
+function execWindowsOpen(target: string, browser?: string, signal?: AbortSignal): Promise<{ code: number; stderr: string }> {
+  const command = browser ?? "rundll32";
+  // Do not use cmd /c start: cmd.exe re-parses &, | and ^ in server-supplied URLs as commands.
+  const args = browser ? [target] : ["url.dll,FileProtocolHandler", target];
+  // Node requires cmd.exe for batch files; cross-spawn keeps each URL in one argument.
+  const execute = browser && /\.(?:bat|cmd)$/i.test(browser) ? crossSpawn : spawn;
+  return new Promise((resolve, reject) => {
+    const child = execute(command, args, { stdio: "ignore", detached: true, ...(signal ? { signal } : {}) });
+    child.unref();
+    const exitWindow = setTimeout(() => resolve({ code: 0, stderr: "" }), LAUNCH_EXIT_WINDOW_MS);
+    exitWindow.unref();
+    child.once("error", (error) => {
+      clearTimeout(exitWindow);
+      reject(error);
+    });
+    child.once("exit", (code, terminationSignal) => {
+      clearTimeout(exitWindow);
+      resolve({ code: code ?? 1, stderr: terminationSignal ? `Terminated by ${terminationSignal}` : "" });
+    });
+  });
+}
+
 async function execOpen(pi: ExtensionAPI, target: string, browser?: string, signal?: AbortSignal) {
   const os = platform();
 
@@ -63,9 +89,7 @@ async function execOpen(pi: ExtensionAPI, target: string, browser?: string, sign
     return pi.exec("open", [target], signal ? { signal } : {});
   }
   if (os === "win32") {
-    return browser
-      ? pi.exec("cmd", ["/c", "start", "", browser, target], signal ? { signal } : {})
-      : pi.exec("cmd", ["/c", "start", "", target], signal ? { signal } : {});
+    return execWindowsOpen(target, browser, signal);
   }
   return browser
     ? pi.exec(browser, [target], signal ? { signal } : {})
@@ -73,6 +97,10 @@ async function execOpen(pi: ExtensionAPI, target: string, browser?: string, sign
 }
 
 export async function openUrl(pi: ExtensionAPI, url: string, browser?: string, signal?: AbortSignal): Promise<void> {
+  const { protocol } = new URL(url);
+  if (protocol !== "http:" && protocol !== "https:") {
+    throw new Error(`Refusing to open a ${protocol} URL; only http and https URLs are opened`);
+  }
   const result = await execOpen(pi, url, browser, signal);
   if (result.code !== 0) {
     throw new Error(result.stderr || `Failed to open browser (exit code ${result.code})`);

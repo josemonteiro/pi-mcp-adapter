@@ -96,12 +96,26 @@ export class RawRequestChannel {
   private readonly transport: Transport;
   private readonly pending = new Map<string, PendingRawRequest>();
   private requestCounter = 0;
-  private readonly defaultTimeoutMs: number;
+  private defaultTimeoutMs: number;
   private attached = false;
 
   constructor(transport: Transport, defaultTimeoutMs?: number) {
     this.transport = transport;
     this.defaultTimeoutMs = defaultTimeoutMs ?? DEFAULT_RAW_REQUEST_TIMEOUT_MS;
+  }
+
+  /**
+   * Restores the channel's fallback timeout after a host connected with a
+   * bounded discovery timeout: tasks/* polls that carry no per-request
+   * timeout fall back to this default, so it must track the connection's
+   * normal per-server/global timeout rather than the discovery one.
+   * Non-positive or non-finite values reset to the 60 s default, matching a
+   * channel created without one.
+   */
+  setDefaultTimeoutMs(timeoutMs: number | undefined): void {
+    this.defaultTimeoutMs = (typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : undefined) ?? DEFAULT_RAW_REQUEST_TIMEOUT_MS;
   }
 
   attach(): void {

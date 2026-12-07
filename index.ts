@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { McpExtensionState } from "./state.ts";
-import { isServerDisabled, type DirectToolSpec, type McpAdapterOptions, type McpConfig, type PromptMetadata, type ServerEntry } from "./types.ts";
+import { isServerDisabled, type DirectToolSpec, type McpAdapterOptions, type McpConfig, type PromptMetadata, type ServerCacheEntry, type ServerEntry } from "./types.ts";
 import type { McpOAuthRuntime } from "./mcp-auth-flow.ts";
 import { Type } from "typebox";
 import type { TSchema } from "typebox";
@@ -15,6 +15,7 @@ import { buildProxyDescription, getLargeDirectToolsAdvisory, getMissingConfigure
 import { isServerInActiveFailureBackoff } from "./failure-backoff.ts";
 import { isServerCacheValid, loadMetadataCache, parseDirectToolSelectors, withSessionMetadata, type MetadataCache } from "./metadata-cache.ts";
 import { createPromptCommand, resolveCachedPrompts } from "./prompts.ts";
+import { createMcpPromptAutocompleteProvider } from "./prompt-autocomplete.ts";
 import { logger } from "./logger.ts";
 import { formatMcpFooterStatus, formatTerminalError, getConfigPathFromArgv, normalizeDirectToolInputSchema, truncateAtWord } from "./utils.ts";
 import { createMcpDirectToolCallRenderer, createMcpProxyToolCallRenderer, createMcpScriptToolCallRenderer, createMcpToolResultRenderer, resolveMcpToolRenderOptions } from "./tool-result-renderer.ts";
@@ -130,6 +131,16 @@ export interface McpRuntimeSnapshotRequest {
   result?: McpRuntimeSnapshotResult;
 }
 
+export const MCP_REFRESH_CATALOG_EVENT = "pi-mcp-adapter:refresh-catalog:v1" as const;
+export const MCP_REFRESH_CATALOG_VERSION = 1 as const;
+
+/** The adapter sets `result` to a promise during `emit()`; await it. */
+export interface McpRefreshCatalogRequest {
+  version: typeof MCP_REFRESH_CATALOG_VERSION;
+  serverName: string;
+  result?: Promise<ServerCacheEntry | undefined>;
+}
+
 export const MCP_RUNTIME_TOOL_CALL_EVENT = "pi-mcp-adapter:runtime-tool-call:v1" as const;
 export const MCP_RUNTIME_TOOL_CALL_VERSION = 1 as const;
 
@@ -150,6 +161,7 @@ export interface McpRuntimeToolCallRequest {
 // Fast path for callers that share the adapter's module and ExtensionAPI.
 const runtimeRegistrars = new WeakMap<ExtensionAPI, (name: string, definition: ServerEntry) => McpServerRegistration>();
 const runtimeSnapshotters = new WeakMap<ExtensionAPI, (name: string) => McpRuntimeServerSnapshot>();
+const runtimeCatalogRefreshers = new WeakMap<ExtensionAPI, (serverName: string) => Promise<ServerCacheEntry | undefined>>();
 
 function resolveProgrammaticClaudePluginPath(path: string, cwd: string): string {
   if (path === "~") return resolve(process.env.HOME ?? "", ".");
@@ -210,10 +222,27 @@ function resolveNamespaceEnvOverride(
 
 function installMcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions) {
   const sessionConfig = options.config !== undefined ? cloneMcpConfig(options.config) : undefined;
+  const defaultProtocolVersion = options.defaultProtocolVersion;
   const programmaticConfig = sessionConfig !== undefined;
   // Before the first config load, so every load in this process agrees.
   if (!programmaticConfig) setPiMcpConfigEnabled(piSupportsMcp(pi));
   let state: McpExtensionState | null = null;
+
+  // Kimchi host: one-time registration of the live prompt-command autocomplete
+  // wrapper. The wrapper closes over `state` via a getter, so owner handoffs
+  // and hands-off state resets need no re-registration. Registration is
+  // interactive-only: outside the TUI broker the call is a documented no-op.
+  let promptAutocompleteWrapperRegistered = false;
+  const registerPromptAutocompleteWrapper = (ctx: ExtensionContext): void => {
+    if (promptAutocompleteWrapperRegistered) return;
+    if (!ctx.hasUI || ctx.mode !== "tui") return;
+    try {
+      ctx.ui.addAutocompleteProvider((base) => createMcpPromptAutocompleteProvider(() => state, base, resolvePromptInvocation));
+      promptAutocompleteWrapperRegistered = true;
+    } catch (error) {
+      logger.debug(`MCP: prompt autocomplete wrapper registration failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
   let sessionCtx: ExtensionContext | null = null;
   let initPromise: Promise<McpExtensionState> | null = null;
   let initStartedPromise: Promise<void> | null = null;
@@ -378,7 +407,7 @@ function installMcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions) {
   const envRaw = process.env.MCP_DIRECT_TOOLS;
   const envDirectToolOverride = parseEnvDirectToolOverride(envRaw);
   const namespaceEnvOverride = resolveNamespaceEnvOverride(envRaw, envDirectToolOverride);
-  const hasStartupServer = Object.values(earlyConfig.mcpServers).some((definition) =>
+  const hasStartupServer = [...Object.values(earlyConfig.mcpServers), ...Object.values(options.initialRuntimeServers ?? {})].some((definition) =>
     !isServerDisabled(definition) && (definition.lifecycle === "eager" || definition.lifecycle === "keep-alive"));
   const registeredDirectTools = new Map<string, string>();
   const registeredDirectToolServers = new Map<string, string>();
@@ -405,6 +434,10 @@ function installMcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions) {
   // Session/runtime scoped server registrations from other extensions. They
   // survive session restarts within this install and die with the process.
   const runtimeServers = new Map<string, { definition: ServerEntry; entry: ServerEntry }>();
+  for (const [name, definition] of Object.entries(options.initialRuntimeServers ?? {})) {
+    const snapshotDefinition = structuredClone(definition);
+    runtimeServers.set(name, { definition: snapshotDefinition, entry: { ...structuredClone(snapshotDefinition), directTools: false } });
+  }
   // Every server registered with Pi's `pi.registerMcpServer()`, and the ones applied to the
   // session by name, with their config JSON; `registration` is null when skipped or overridden.
   let piRegistered: RegisteredMcpServer[] = [];
@@ -749,6 +782,9 @@ function installMcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions) {
       if (hasProjectServerDefinitions(loadedConfig)) return undefined;
       config = loadedConfig;
     }
+    for (const [name, { entry }] of runtimeServers) {
+      if (!Object.hasOwn(config.mcpServers, name)) config.mcpServers[name] = entry;
+    }
     const cache = loadMetadataCache();
     const enabledServers = Object.values(config.mcpServers).filter((definition) => !isServerDisabled(definition));
     if (enabledServers.some((definition) => definition.lifecycle === "eager" || definition.lifecycle === "keep-alive")) return undefined;
@@ -795,6 +831,20 @@ function installMcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions) {
   }
 
   const registeredPromptCommands = new Set<string>();
+
+  function resolvePromptInvocation(commandName: string): string | null {
+    if (!registeredPromptCommands.has(commandName)) return null;
+    try {
+      const matches = pi.getCommands().filter((command) => command.name === commandName);
+      // Public command info exposes raw names, not Pi's resolved invocation
+      // names. When the raw name is shared, its owner and :N alias cannot be
+      // established here; fail closed and leave the base provider in charge.
+      return matches.length === 1 ? commandName : null;
+    } catch {
+      // Lifecycle handoffs can temporarily make the registry inaccessible.
+      return null;
+    }
+  }
 
   function registerPromptCommands(specs: Iterable<PromptMetadata>): void {
     for (const spec of specs) {
@@ -918,8 +968,19 @@ function installMcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions) {
       },
     };
   };
+  const refreshConfiguredCatalog = async (serverName: string): Promise<ServerCacheEntry | undefined> => {
+    if (typeof serverName !== "string" || serverName.trim() === "") {
+      throw new Error("MCP catalog refresh requires a non-empty server name");
+    }
+    const targetState = state;
+    if (!targetState) throw new Error("MCP is not initialized");
+    const guard = captureRuntimeGuard(targetState);
+    const core = await loadForRuntime(loadCoreRuntime, guard);
+    return core.refreshServerCatalog(targetState, serverName);
+  };
   runtimeRegistrars.set(pi, registerAdapterServer);
   runtimeSnapshotters.set(pi, getRuntimeServerSnapshot);
+  runtimeCatalogRefreshers.set(pi, refreshConfiguredCatalog);
   pi.events.on(MCP_RUNTIME_REGISTER_EVENT, (rawRequest: unknown) => {
     if (typeof rawRequest !== "object" || rawRequest === null || Array.isArray(rawRequest)) return;
     const request = rawRequest as McpRuntimeRegistrationRequest;
@@ -947,6 +1008,16 @@ function installMcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions) {
     } catch (error) {
       request.result = { ok: false, error: error instanceof Error ? error : new Error(String(error)) };
     }
+  });
+  pi.events.on(MCP_REFRESH_CATALOG_EVENT, (rawRequest: unknown) => {
+    if (typeof rawRequest !== "object" || rawRequest === null || Array.isArray(rawRequest)) return;
+    const request = rawRequest as McpRefreshCatalogRequest;
+    if (request.result !== undefined) return;
+    if (request.version !== MCP_REFRESH_CATALOG_VERSION) {
+      request.result = Promise.reject(new Error(`Unsupported MCP catalog refresh version: ${String(request.version)}`));
+      return;
+    }
+    request.result = refreshConfiguredCatalog(request.serverName);
   });
   pi.events.on(MCP_RUNTIME_TOOL_CALL_EVENT, (rawRequest: unknown) => {
     if (typeof rawRequest !== "object" || rawRequest === null || Array.isArray(rawRequest)) return;
@@ -1092,6 +1163,7 @@ function installMcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions) {
       assertRuntimeGuard(guard);
       owner.addCleanup(() => cleanupMaterializedBinaryResources(owner.signal));
       assertRuntimeGuard(guard);
+      const sessionMetadataObserver = options.createSessionMetadataObserver?.() ?? options.onSessionMetadata;
       const initialization = core.initializeMcp(pi, ctx, owner, {
         ...(programmaticConfig || options.configPath !== undefined
           ? {
@@ -1099,6 +1171,13 @@ function installMcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions) {
               ...(sessionConfig !== undefined ? { config: sessionConfig } : {}),
             }
           : {}),
+        ...(defaultProtocolVersion !== undefined ? { defaultProtocolVersion } : {}),
+        ...(sessionMetadataObserver !== undefined ? { onSessionMetadata: sessionMetadataObserver } : {}),
+        initialRuntimeServers: Object.fromEntries([...runtimeServers].map(([name, { entry }]) => [name, entry])),
+        ...(options.initialRuntimeDiscoveryTimeoutMs !== undefined
+          ? { initialRuntimeDiscoveryTimeoutMs: options.initialRuntimeDiscoveryTimeoutMs }
+          : {}),
+        ...(options.startupDiscovery !== undefined ? { startupDiscovery: options.startupDiscovery } : {}),
         oauthRuntime,
         excludeProjectServers,
         // Pi awaits session_start handlers in order. Returning before the approval
@@ -1144,7 +1223,9 @@ function installMcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions) {
         for (const [name, { entry }] of runtimeServers) {
           guard();
           if (Object.hasOwn(nextState.config.mcpServers, name)) {
-            console.error(`MCP: runtime-registered server "${name}" now collides with a configured server; keeping the configured server`);
+            if (nextState.config.mcpServers[name] !== entry) {
+              console.error(`MCP: runtime-registered server "${name}" now collides with a configured server; keeping the configured server`);
+            }
             continue;
           }
           nextState.config.mcpServers[name] = entry;
@@ -1163,6 +1244,13 @@ function installMcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions) {
           }
           syncToolSurface(ctx);
         };
+        guard();
+        // Kimchi host: the TUI autocomplete provider snapshots the registered
+        // command list once. A live wrapper over it surfaces prompt commands
+        // registered later in the session. One registration per process — the
+        // wrapper reads state at keystroke time, so owner handoffs need no
+        // re-registration. ctx.ui is a no-op broker outside interactive mode.
+        registerPromptAutocompleteWrapper(ctx);
         guard();
         syncPromptCommands();
         guard();
@@ -1706,8 +1794,13 @@ function installMcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions) {
     },
   });
   registerMcpCommand("mcp-adapter");
-  // /mcp at load replaces Pi 0.99+'s built-in MCP; a supplied config doesn't read Pi's files, so it keeps the built-in.
-  if (!programmaticConfig || !piSupportsMcp(pi)) registerMcpCommand("mcp");
+  // Kimchi: always register /mcp — pi 0.99+/1.2's built-in MCP reads the same
+  // mcp.json files Kimchi's compat layers write (adapter-format), so keeping
+  // the built-in double-connects every server and its stricter native schema
+  // (auth as {provider}) rejects the adapter's "oauth" shorthand with a
+  // startup warning. Registering /mcp at load makes pi's loader omit the
+  // replaceable built-in extension entirely (upstream-designed replacement).
+  registerMcpCommand("mcp");
   // Opt-in `mcp.panel.open` keys open the panel without touching the editor draft.
   // Shortcut handlers get no reload(), so dispatch the command: its context has one.
   if (!programmaticConfig) {
@@ -2354,7 +2447,21 @@ export function createMcpAdapter(options: McpAdapterOptions = {}) {
   return function mcpAdapter(pi: ExtensionAPI) {
     installMcpAdapter(pi, {
       ...(options.configPath !== undefined ? { configPath: options.configPath } : {}),
+      ...(options.initialRuntimeServers !== undefined ? { initialRuntimeServers: options.initialRuntimeServers } : {}),
+      ...(options.initialRuntimeDiscoveryTimeoutMs !== undefined
+        ? { initialRuntimeDiscoveryTimeoutMs: options.initialRuntimeDiscoveryTimeoutMs }
+        : {}),
+      ...(options.startupDiscovery !== undefined ? { startupDiscovery: options.startupDiscovery } : {}),
       ...(factoryConfig !== undefined ? { config: cloneMcpConfig(factoryConfig) } : {}),
+      ...(options.defaultProtocolVersion !== undefined
+        ? { defaultProtocolVersion: options.defaultProtocolVersion }
+        : {}),
+      ...(options.onSessionMetadata !== undefined ? { onSessionMetadata: options.onSessionMetadata } : {}),
+      ...(options.createSessionMetadataObserver !== undefined
+        ? { createSessionMetadataObserver: options.createSessionMetadataObserver }
+        : {}),
+      ...(options.externalCatalogs !== undefined ? { externalCatalogs: options.externalCatalogs } : {}),
+      ...(options.serverPriority !== undefined ? { serverPriority: options.serverPriority } : {}),
     });
   };
 }
@@ -2381,6 +2488,26 @@ export function registerMcpServer(options: { pi: ExtensionAPI; name: string; def
   }
   if (!request.result.ok) throw request.result.error;
   return request.result.registration;
+}
+
+/**
+ * Refresh a configured server's catalog without registering or persisting a
+ * runtime server. Connected servers refresh in place; disconnected lazy
+ * servers are connected only for the listing and then closed.
+ */
+export function refreshMcpServerCatalog(options: { pi: ExtensionAPI; serverName: string }): Promise<ServerCacheEntry | undefined> {
+  const { pi, serverName } = options;
+  const refresh = runtimeCatalogRefreshers.get(pi);
+  if (refresh) return refresh(serverName);
+  const request: McpRefreshCatalogRequest = {
+    version: MCP_REFRESH_CATALOG_VERSION,
+    serverName,
+  };
+  pi.events.emit(MCP_REFRESH_CATALOG_EVENT, request);
+  if (!request.result) {
+    return Promise.reject(new Error("pi-mcp-adapter is not installed for this Pi instance"));
+  }
+  return request.result;
 }
 
 /**

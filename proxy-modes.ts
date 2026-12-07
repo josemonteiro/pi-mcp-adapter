@@ -15,7 +15,7 @@ import { resolveMcpResultContent, transformMcpResourceContents } from "./tool-re
 import { guardMcpOutput, guardedMcpDetails, resolveMcpOutputGuardOptions, scriptPipeHint } from "./mcp-output-guard.ts";
 import { maybeStartUiSession, summarizeUiSessionResult, type UiSessionRuntime } from "./ui-session.ts";
 import { formatAuthRequiredMessage, formatMcpStatus, normalizeToolArguments, resolveServerUrl, truncateAtWord, withToolCallIdMeta } from "./utils.ts";
-import { authenticate, completeAuthFromInput, getAuthStatus, startAuth, supportsOAuth } from "./mcp-auth-flow.ts";
+import { authenticate, completeAuthFromInput, getAuthStatus, hasPendingAuth, startAuth, supportsOAuth } from "./mcp-auth-flow.ts";
 import { SessionRecoveryAuthRequiredError, withSessionRecovery } from "./session-recovery.ts";
 import { callToolViaTaskSession } from "./mcp-tasks.ts";
 import { callToolPausingForElicitation } from "./elicitation-handler.ts";
@@ -241,6 +241,8 @@ function ensureBackgroundAuthWatcher(
   serverName: string,
   serverUrl: string,
   definition: ServerEntry,
+  authorizationUrl: string,
+  loopbackCapture: boolean,
 ): void {
   let watchers = backgroundAuthWatchers.get(state);
   if (!watchers) {
@@ -257,7 +259,14 @@ function ensureBackgroundAuthWatcher(
   const watcher = authenticate(serverName, serverUrl, definition, authOptions).then(async (status) => {
     throwIfAborted(state.owner.signal);
     if (status !== "authenticated") throw new Error(`OAuth authentication ended with status: ${status}`);
-    await state.manager.close(serverName);
+    try {
+      await state.manager.close(serverName);
+    } catch {
+      // authenticate() has already persisted this flow's grant. Connection
+      // cleanup is separate: lazy healing/reconnect can recover its failure,
+      // but this watcher must still deliver its own authenticated outcome.
+      state.ui?.notify(`MCP OAuth: connection cleanup failed after authenticating "${serverName}"; continuing with the persisted grant`, "warning");
+    }
     throwIfAborted(state.owner.signal);
     clearFailure(state, serverName, "auth-background-complete");
     updateStatusBar(state);
@@ -278,11 +287,15 @@ function ensureBackgroundAuthWatcher(
       if (isAbortError(statusError, state.owner.signal)) return;
     }
     if (state.owner.signal.aborted) return;
+    const message = error instanceof Error ? error.message : String(error);
+    const timeoutInstructions = message === "OAuth callback timeout - authorization took too long"
+      ? `\n\n${formatManualAuthInstructions(serverName, authorizationUrl, loopbackCapture)}`
+      : "";
     emitAuthStatus(
       state,
       serverName,
       "failed",
-      `OAuth authentication failed for MCP server "${serverName}". Start authorization again or inspect trusted logs.`,
+      `OAuth authentication failed for MCP server "${serverName}". Start authorization again or inspect trusted logs.${timeoutInstructions}`,
     );
   }).finally(() => {
     if (watchers?.get(serverName) === watcher) watchers.delete(serverName);
@@ -322,24 +335,27 @@ function getRedirectDetails(authorizationUrl: string): { port?: number; remote: 
   }
 }
 
-function formatManualAuthInstructions(serverName: string, authorizationUrl: string): string {
+function formatManualAuthInstructions(serverName: string, authorizationUrl: string, loopbackCapture = false): string {
   const redirect = getRedirectDetails(authorizationUrl);
+  const watchingLocal = !redirect.remote || loopbackCapture;
   const redirectNote = redirect.remote
-    ? "The provider uses a pre-registered HTTPS callback. Copy its full URL from the browser address bar, even if the destination page reports an error."
+    ? loopbackCapture
+      ? "The provider uses a pre-registered HTTPS callback that bounces to the loopback listener, so authentication can complete automatically. If the browser instead shows an error page, copy its full URL from the address bar and send it back so the OAuth state can be checked."
+      : "The provider uses a pre-registered HTTPS callback. Copy its full URL from the browser address bar, even if the destination page reports an error."
     : `The adapter is watching${redirect.port ? ` local port ${redirect.port}` : " the local callback"} and will report when authentication completes.`;
 
   return [
     `MCP OAuth required for "${serverName}".`,
     "",
-    redirect.remote
-      ? "The adapter is attempting to open this authorization URL in your local browser:"
-      : "The adapter is attempting to open this authorization URL and watching for its callback:",
+    watchingLocal
+      ? "The adapter is attempting to open this authorization URL and watching for its callback:"
+      : "The adapter is attempting to open this authorization URL in your local browser:",
     "",
     authorizationUrl,
     "",
-    redirect.remote
-      ? "After approving, copy the full callback URL from your browser address bar and send it back with:"
-      : "If the browser does not open or the callback is not detected, open the URL above and complete manually with:",
+    watchingLocal
+      ? "If the browser does not open or the callback is not detected, open the URL above and complete manually with:"
+      : "After approving, copy the full callback URL from your browser address bar and send it back with:",
     `mcp({ action: "auth-complete", server: "${serverName}", args: { redirectUrl: "PASTE_REDIRECT_URL_HERE" } })`,
     "",
     redirect.remote
@@ -393,14 +409,14 @@ async function attemptAutoAuth(
         serverUrl,
         definition,
         signal
-          ? { authStorageOptions: state.authStorageOptions, signal, runtime: state.oauthRuntime }
-          : { authStorageOptions: state.authStorageOptions, runtime: state.oauthRuntime },
+          ? { authStorageOptions: state.authStorageOptions, signal, runtime: state.oauthRuntime, openAuthorizationUrl: state.openBrowser }
+          : { authStorageOptions: state.authStorageOptions, runtime: state.oauthRuntime, openAuthorizationUrl: state.openBrowser },
       );
     } else {
       if (signal) {
-        await authenticate(serverName, serverUrl, definition, { signal, runtime: state.oauthRuntime });
+        await authenticate(serverName, serverUrl, definition, { signal, runtime: state.oauthRuntime, openAuthorizationUrl: state.openBrowser });
       } else {
-        await authenticate(serverName, serverUrl, definition, { runtime: state.oauthRuntime });
+        await authenticate(serverName, serverUrl, definition, { runtime: state.oauthRuntime, openAuthorizationUrl: state.openBrowser });
       }
     }
     return { status: "success" };
@@ -626,7 +642,7 @@ export async function executeAuthStart(state: McpExtensionState, serverName: str
       };
     }
 
-    const { authorizationUrl } = state.authStorageOptions
+    const { authorizationUrl, loopbackCapture } = state.authStorageOptions
       ? ownedSignal
         ? await startAuth(serverName, serverUrl, definition, { authStorageOptions: state.authStorageOptions, signal: ownedSignal, runtime: state.oauthRuntime })
         : await startAuth(serverName, serverUrl, definition, { authStorageOptions: state.authStorageOptions, runtime: state.oauthRuntime })
@@ -641,18 +657,29 @@ export async function executeAuthStart(state: McpExtensionState, serverName: str
     }
 
     if (getRedirectDetails(authorizationUrl).remote) {
+      // Remote https redirects with an armed loopback capture complete through
+      // the local callback listener in the background; without it they stay
+      // paste-only via auth-complete.
+      if (loopbackCapture) {
+        ensureBackgroundAuthWatcher(state, serverName, serverUrl, definition, authorizationUrl, loopbackCapture === true);
+      }
       try {
         await state.openBrowser(authorizationUrl);
       } catch (error) {
         if (isAbortError(error, ownedSignal)) throw error;
       }
     } else {
-      ensureBackgroundAuthWatcher(state, serverName, serverUrl, definition);
+      ensureBackgroundAuthWatcher(state, serverName, serverUrl, definition, authorizationUrl, loopbackCapture === true);
     }
 
     return {
-      content: [{ type: "text" as const, text: formatManualAuthInstructions(serverName, authorizationUrl) }],
-      details: { mode: "auth-start", server: serverName, authorizationUrl },
+      content: [{ type: "text" as const, text: formatManualAuthInstructions(serverName, authorizationUrl, loopbackCapture === true) }],
+      details: {
+        mode: "auth-start",
+        server: serverName,
+        authorizationUrl,
+        ...(getRedirectDetails(authorizationUrl).remote && !loopbackCapture ? { handoff: "manual" as const } : {}),
+      },
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -1473,6 +1500,23 @@ export async function executeCall(
       }
     }
 
+    // An out-of-band re-auth (settings probe, another chat) may have written
+    // a fresh credential since this episode started; reconnect re-reads the
+    // shared store. Skipped while an interactive flow owns the episode so
+    // they don't race as competing OAuth owners.
+    const definition = state.config.mcpServers[serverName];
+    if (connection?.status === "needs-auth"
+      && definition !== undefined
+      && !isServerDisabled(definition)
+      && !hasPendingAuth(serverName, state.authStorageOptions, state.oauthRuntime)) {
+      try {
+        connection = await state.manager.reconnect(serverName, definition, connection, ownedSignal);
+      } catch (error) {
+        if (isAbortError(error, ownedSignal)) throw error;
+        // Fall through to the auth-required guidance below.
+      }
+    }
+
     if (connection?.status === "needs-auth") {
       const message = getAuthRequiredMessage(state, serverName);
       return {
@@ -1650,6 +1694,7 @@ export async function executeCall(
           config: state.config,
           ...(ownedSignal ? { signal: ownedSignal } : {}),
           onNeedsAuth: recoverAuthConnection,
+          hasPendingAuth: (name: string) => hasPendingAuth(name, state.authStorageOptions, state.oauthRuntime),
         },
         serverName,
         async (conn) => {
@@ -1695,6 +1740,7 @@ export async function executeCall(
         config: state.config,
         ...(ownedSignal ? { signal: ownedSignal } : {}),
         onNeedsAuth: recoverAuthConnection,
+        hasPendingAuth: (name: string) => hasPendingAuth(name, state.authStorageOptions, state.oauthRuntime),
       },
       serverName,
       async (conn) => {

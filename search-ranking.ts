@@ -289,7 +289,11 @@ export function rankToolMatches(
       if (score !== null) matches.push({ server: serverName, tool: prepared.tool, score });
     }
   }
-  return matches.sort((a, b) => b.score - a.score || a.tool.name.localeCompare(b.tool.name));
+  return matches.sort((a, b) =>
+    b.score - a.score
+    || (state.serverPriority?.(b.server) ?? 0) - (state.serverPriority?.(a.server) ?? 0)
+    || a.tool.name.localeCompare(b.tool.name)
+  );
 }
 
 export function paginate<T>(items: T[], offset: number, limit: number): { items: T[]; total: number; hasMore: boolean; nextOffset: number | null } {

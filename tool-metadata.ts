@@ -1,9 +1,8 @@
-import { getToolUiResourceUri } from "./ui-app-bridge-helpers.ts";
 import type { McpExtensionState } from "./state.ts";
 import type { ToolMetadata, McpTool, McpResource, ServerEntry, ToolPrefix } from "./types.ts";
 import { createToolSelectorCandidateIndex, formatToolName, getToolNameCandidates, isToolAllowed, resolveToolPrefix, resolveUniqueNameOwnership } from "./types.ts";
 import { resourceNameToToolName } from "./resource-tools.ts";
-import { extractToolAnnotations, extractToolUiStreamMode } from "./utils.ts";
+import { extractToolAnnotations } from "./utils.ts";
 import { extractUiToolVisibility, isUiToolVisibleToModel } from "./ui-tool-visibility.ts";
 
 export function buildToolMetadata(
@@ -89,13 +88,9 @@ export function buildToolMetadata(
     if (!isUiToolVisibleToModel(uiVisibility)) {
       continue;
     }
-    let uiResourceUri: string | undefined;
-    try {
-      uiResourceUri = getToolUiResourceUri({ _meta: tool._meta });
-    } catch {
-      failedTools.push(tool.name);
-    }
-    const uiStreamMode = extractToolUiStreamMode(tool._meta);
+    // Host MCP UI disable: Kimchi does not yet properly support the MCP UI
+    // standard, so tools never acquire interactive UI resources here. Remove
+    // when the harness supports MCP Apps (or adopts an upstream disable option).
     const annotations = extractToolAnnotations(tool.annotations);
     metadata.push({
       name,
@@ -103,9 +98,7 @@ export function buildToolMetadata(
       description: tool.description ?? "",
       ...(tool.inputSchema !== undefined ? { inputSchema: tool.inputSchema } : {}),
       ...(tool.outputSchema !== undefined ? { outputSchema: tool.outputSchema } : {}),
-      ...(uiResourceUri !== undefined ? { uiResourceUri } : {}),
       ...(uiVisibility !== undefined ? { uiVisibility } : {}),
-      ...(uiStreamMode !== undefined ? { uiStreamMode } : {}),
       ...(annotations !== undefined ? { annotations } : {}),
     });
   }

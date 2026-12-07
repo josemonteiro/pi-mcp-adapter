@@ -8,6 +8,9 @@ import {
 
 import type { ServerEntry } from "./types.ts";
 
+// Kimchi: host hook for authorize-URL shaping (see mcp-oauth-provider.ts).
+export { setAuthorizationUrlTransform, type AuthorizationUrlTransform } from "./mcp-oauth-provider.ts";
+
 export type McpOAuthTokens = StoredTokens;
 export type McpOAuthStorageOptions = AuthStorageOptions;
 export interface McpOAuthTokenOptions {

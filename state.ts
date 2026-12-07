@@ -1,9 +1,10 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { McpAdapterOptions } from "./types.ts";
 import type { ConsentManager } from "./consent-manager.ts";
 import type { McpLifecycleManager } from "./lifecycle.ts";
 import type { McpServerManager } from "./server-manager.ts";
 import type { AuthStorageOptions } from "./mcp-auth.ts";
-import type { ServerDefinition, ToolMetadata, PromptMetadata, ServerCacheEntry, McpConfig, UiSessionMessages, UiStreamSummary, McpStatusEventBus, UiServerHandle, ProjectServerBlock } from "./types.ts";
+import type { ServerDefinition, ToolMetadata, PromptMetadata, ServerCacheEntry, McpConfig, UiSessionMessages, UiStreamSummary, McpStatusEventBus, UiServerHandle, ProjectServerBlock, McpExternalCatalogProvider } from "./types.ts";
 import type { UiResourceHandler } from "./ui-resource-handler.ts";
 import type { McpRuntimeOwner } from "./runtime-owner.ts";
 import type { McpOAuthRuntime } from "./mcp-auth-flow.ts";
@@ -78,5 +79,11 @@ export interface McpExtensionState {
   ui?: ExtensionContext["ui"];
   sendMessage?: SendMessageFn;
   onToolMetadataUpdated?: (serverName: string, reason: string) => void | Promise<void>;
+  /** Immediate in-memory catalog observation for a host's session-bound policy. */
+  onSessionMetadata?: McpAdapterOptions["onSessionMetadata"];
+  /** Host-provided read-only catalogs for /mcp and status output. */
+  externalCatalogs?: McpExternalCatalogProvider[];
+  /** Optional tie-break for equal search scores; higher values rank first. */
+  serverPriority?: (serverName: string) => number;
   statusEvents?: McpStatusEventBus;
 }

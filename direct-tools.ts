@@ -11,7 +11,7 @@ import { resolveMcpResultContent, transformMcpResourceContents } from "./tool-re
 import { guardMcpOutput, guardedMcpDetails, resolveMcpOutputGuardOptions, scriptPipeHint } from "./mcp-output-guard.ts";
 import { maybeStartUiSession, summarizeUiSessionResult, type UiSessionRuntime } from "./ui-session.ts";
 import { isServerDisabled } from "./types.ts";
-import { authenticate, supportsOAuth } from "./mcp-auth-flow.ts";
+import { authenticate, hasPendingAuth, supportsOAuth } from "./mcp-auth-flow.ts";
 import { formatAuthRequiredMessage, normalizeToolArguments, resolveServerUrl, withToolCallIdMeta } from "./utils.ts";
 import { SessionRecoveryAuthRequiredError, withSessionRecovery } from "./session-recovery.ts";
 import { combineAbortSignals, isAbortError } from "./runtime-owner.ts";
@@ -284,6 +284,7 @@ export function createDirectToolExecutor(
             config: state.config,
             ...(ownedSignal ? { signal: ownedSignal } : {}),
             onNeedsAuth: recoverAuthConnection,
+            hasPendingAuth: (name: string) => hasPendingAuth(name, state.authStorageOptions, state.oauthRuntime),
           },
           spec.serverName,
           async (conn) => {
@@ -327,6 +328,7 @@ export function createDirectToolExecutor(
           config: state.config,
           ...(ownedSignal ? { signal: ownedSignal } : {}),
           onNeedsAuth: recoverAuthConnection,
+          hasPendingAuth: (name: string) => hasPendingAuth(name, state.authStorageOptions, state.oauthRuntime),
         },
         spec.serverName,
         async (conn) => {

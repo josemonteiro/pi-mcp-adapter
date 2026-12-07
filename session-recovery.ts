@@ -77,6 +77,13 @@ export interface SessionRecoveryDeps {
   config: McpConfig;
   signal?: AbortSignal;
   onNeedsAuth?: (serverName: string) => Promise<ServerConnection | undefined>;
+  /**
+   * Reports that an interactive OAuth flow for this server is in flight.
+   * Set by call-path sites; when true the 401 recovery stays out of the way
+   * (errors surface unchanged) instead of racing the interactive flow with a
+   * reconnect that re-reads a store the flow is still writing to.
+   */
+  hasPendingAuth?: (serverName: string) => boolean;
 }
 
 /**
@@ -113,8 +120,20 @@ export async function withSessionRecovery<T>(
     if (definition && supportsOAuth(definition) && unauthorized) {
       invalidateAuthEntryCache(serverName);
     }
-    // A provider token rejected or gone reconnects, which ends in needs-auth when Pi has no token.
-    if (!isTerminatedSession(err, hadSessionId) && !(unauthorized && typeof definition?.auth === "object")) {
+    // A provider or OAuth token rejected or gone reconnects, which ends in
+    // needs-auth when Pi has no token. supportsOAuth covers plain OAuth
+    // definitions (auth: "oauth" or auto-detected), so an out-of-band
+    // re-auth (settings probe, another session) heals the live session on
+    // the next tool call.
+    if (
+      !isTerminatedSession(err, hadSessionId)
+      // Skip the healing reconnect while an interactive flow owns the
+      // episode, mirroring the call-path gates' hasPendingAuth guard.
+      && !(unauthorized
+        && definition !== undefined
+        && (typeof definition.auth === "object" || supportsOAuth(definition))
+        && !deps.hasPendingAuth?.(serverName))
+    ) {
       throw err;
     }
 

@@ -48,6 +48,7 @@ export { getFailureAgeSeconds, getFailureMessage } from "./failure-backoff.ts";
 
 const MAX_FAILURE_MESSAGE_CHARS = 8 * 1024;
 const failureExpiryTimers = new WeakMap<McpExtensionState, Map<string, ReturnType<typeof setTimeout>>>();
+const catalogRefreshes = new WeakMap<McpExtensionState, Map<string, Promise<ServerCacheEntry | undefined>>>();
 
 function getFailureExpiryTimers(state: McpExtensionState): Map<string, ReturnType<typeof setTimeout>> {
   let timers = failureExpiryTimers.get(state);
@@ -150,12 +151,18 @@ export async function initializeMcp(
       : await applyProjectServerTrustToConfig(loadMcpConfig(configPath, cwd), ctx);
   options.onProjectTrustResolved?.();
   const config = trustResult.config;
+  for (const [name, entry] of Object.entries(options.initialRuntimeServers ?? {})) {
+    if (!Object.hasOwn(config.mcpServers, name)) config.mcpServers[name] = entry;
+  }
   const authStorageOptions = getAuthStorageOptions(config.settings?.oauthDir, cwd, config.settings?.oauthCredentialStore);
 
   const ownsOAuthRuntime = options.oauthRuntime === undefined;
   const oauthRuntime = options.oauthRuntime ?? createOAuthRuntime(owner.signal);
   const manager = new McpServerManager(cwd);
   manager.setRuntimeSignal?.(owner.signal);
+  if (options.defaultProtocolVersion !== undefined) {
+    manager.setDefaultProtocolVersion?.(options.defaultProtocolVersion);
+  }
   manager.setOAuthRuntime?.(oauthRuntime);
   manager.setDefaultRequestTimeoutMs(config.settings?.requestTimeoutMs);
   manager.setTraceConfig?.(config.settings?.trace);
@@ -208,6 +215,7 @@ export async function initializeMcp(
   const consentManager = new ConsentManager("once-per-server", persistSessionApproval);
   const state: McpExtensionState = {
     owner,
+    onSessionMetadata: options.onSessionMetadata,
     manager,
     lifecycle,
     toolMetadata,
@@ -227,6 +235,8 @@ export async function initializeMcp(
     approvedServers: new Map(),
     ...(persistSessionApproval !== undefined ? { persistSessionApproval } : {}),
     ...(sessionManager !== undefined ? { sessionManager } : {}),
+    ...(options.externalCatalogs !== undefined ? { externalCatalogs: options.externalCatalogs } : {}),
+    ...(options.serverPriority !== undefined ? { serverPriority: options.serverPriority } : {}),
     approvalEvents: pi.events,
     uiResourceHandler,
     consentManager,
@@ -297,6 +307,7 @@ export async function initializeMcp(
   const cache = serverEntries.length > 0 ? loadMetadataCache() : null;
   const needsDiscovery = new Set<string>();
   const failedDiscovery = new Set<string>();
+  const startupDiscoveryNames = new Set(options.startupDiscovery?.serverNames ?? []);
 
   const prefix = config.settings?.toolPrefix ?? "server";
   let cachedSelectorCandidateIndex: ToolSelectorCandidateIndex | undefined;
@@ -315,7 +326,15 @@ export async function initializeMcp(
     }
 
     const cachedEntry = cache?.servers?.[name];
-    if (cachedEntry && isServerCacheValid(cachedEntry, definition)) {
+    // Runtime-scoped servers (initialRuntimeServers) join every initialization's
+    // startup discovery regardless of cache state: a valid-looking but empty
+    // or private-scoped cached catalog must not suppress the live listing the
+    // host asked for. startupDiscovery is the same opt-in for configured
+    // servers without runtime registration or persistence.
+    const runtimeDiscoveryServer = options.initialRuntimeServers?.[name] !== undefined;
+    const startupDiscoveryServer = startupDiscoveryNames.has(name);
+    const forceDiscovery = runtimeDiscoveryServer || startupDiscoveryServer;
+    if (cachedEntry && isServerCacheValid(cachedEntry, definition) && !forceDiscovery) {
       const hasToolFilters =
         (Array.isArray(definition.includeTools) && definition.includeTools.length > 0) ||
         (Array.isArray(definition.excludeTools) && definition.excludeTools.length > 0);
@@ -334,10 +353,10 @@ export async function initializeMcp(
         serverInstructions.set(name, cachedEntry.instructions);
       }
       seedObservedOutputs(state, name, cachedEntry);
-    } else if (cachedEntry?.discoveryFailed && cachedEntry.configHash === tryComputeServerHash(definition)) {
+    } else if (cachedEntry?.discoveryFailed && cachedEntry.configHash === tryComputeServerHash(definition) && !forceDiscovery) {
       // Startup tries a config once; a server that failed is tried again on first use.
       failedDiscovery.add(name);
-    } else if (cachedEntry?.cacheScope !== "private") {
+    } else if (forceDiscovery || cachedEntry?.cacheScope !== "private") {
       needsDiscovery.add(name);
     }
   }
@@ -357,13 +376,31 @@ export async function initializeMcp(
 
   const results = await parallelLimit(startupServers, 10, async ([name, definition]) => {
     const resident = (definition.lifecycle ?? "lazy") !== "lazy" || getEffectiveIdleTimeoutMinutes(state, name) === 0;
+    const runtimeDiscoveryTimeout = options.initialRuntimeServers?.[name] === definition
+      ? options.initialRuntimeDiscoveryTimeoutMs
+      : undefined;
+    const startupDiscoveryTimeout = startupDiscoveryNames.has(name) ? options.startupDiscovery?.timeoutMs : undefined;
+    const discoveryTimeout = runtimeDiscoveryTimeout ?? startupDiscoveryTimeout;
+    const discoveryDefinition = discoveryTimeout !== undefined
+      ? { ...definition, requestTimeoutMs: discoveryTimeout }
+      : definition;
     try {
-      const connection = await manager.connect(name, definition, runtimeSignal);
+      const connection = await manager.connect(name, discoveryDefinition, runtimeSignal);
       if (connection.status === "needs-auth") {
         const error = typeof definition.auth === "object"
           ? providerSignInMessage(name, definition.auth.provider)
           : `OAuth authentication required. Run /mcp-auth ${name}.`;
         return { name, definition, resident, connection: null, error, transient: false };
+      }
+      // Resident connections use normal per-server/global timeouts for later
+      // calls. The task channel captured the discovery timeout as its own
+      // default when the connection was created, and tasks/* polls fall back
+      // to that default, so reset it alongside the restored definition.
+      if (discoveryDefinition !== definition) {
+        connection.definition = definition;
+        connection.taskChannel?.setDefaultTimeoutMs(
+          definition.requestTimeoutMs ?? config.settings?.requestTimeoutMs,
+        );
       }
       // Capture before closing; the closed connection keeps its catalog for publication below.
       captureMetadata(state, name, connection, () => cache);
@@ -617,6 +654,74 @@ export function updateMetadataCache(
   if (entry) saveMetadataCache({ version: 1, servers: { [serverName]: entry } });
 }
 
+/**
+ * Refreshes one configured server's catalog on demand without changing the
+ * configured definition, runtime registrations, or lifecycle ownership.
+ * Connected servers refresh in place. Disconnected lazy servers are connected
+ * only for the listing and closed afterwards unless the server is resident.
+ */
+export function refreshServerCatalog(
+  state: McpExtensionState,
+  serverName: string,
+): Promise<ServerCacheEntry | undefined> {
+  let refreshes = catalogRefreshes.get(state);
+  if (!refreshes) catalogRefreshes.set(state, refreshes = new Map());
+  const existing = refreshes.get(serverName);
+  if (existing) return existing;
+  const pass = refreshServerCatalogUncached(state, serverName).finally(() => {
+    if (refreshes.get(serverName) === pass) refreshes.delete(serverName);
+  });
+  refreshes.set(serverName, pass);
+  return pass;
+}
+
+async function refreshServerCatalogUncached(
+  state: McpExtensionState,
+  serverName: string,
+): Promise<ServerCacheEntry | undefined> {
+  state.owner.throwIfInactive();
+  const definition = state.config.mcpServers[serverName];
+  if (!definition) throw new Error(`MCP server "${serverName}" is not configured`);
+  if (isServerDisabled(definition)) throw new Error(`MCP server "${serverName}" is disabled`);
+
+  const current = state.manager.getConnection(serverName);
+  if (current?.status === "connected") {
+    const result = await state.manager.refreshTools(serverName, current, state.owner.signal);
+    if (result === "superseded") throw new Error(`MCP server "${serverName}" changed while refreshing`);
+    if (result === "refresh-timeout") throw new Error(`MCP server "${serverName}" timed out while refreshing`);
+    const connection = state.manager.getConnection(serverName);
+    if (!connection || connection.status !== "connected") {
+      throw new Error(`MCP server "${serverName}" disconnected while refreshing`);
+    }
+    return publishRefreshedCatalog(state, serverName, connection);
+  }
+
+  const resident = (definition.lifecycle ?? "lazy") !== "lazy" || getEffectiveIdleTimeoutMinutes(state, serverName) === 0;
+  const connection = await state.manager.connect(serverName, definition, state.owner.signal);
+  if (connection.status === "needs-auth") {
+    if (!resident) await state.manager.close(serverName);
+    throw new Error(`MCP server "${serverName}" requires authentication`);
+  }
+  try {
+    return publishRefreshedCatalog(state, serverName, connection);
+  } finally {
+    if (!resident) await state.manager.close(serverName);
+  }
+}
+
+function publishRefreshedCatalog(
+  state: McpExtensionState,
+  serverName: string,
+  connection: ServerConnection,
+): ServerCacheEntry | undefined {
+  const entry = captureMetadata(state, serverName, connection, loadMetadataCache);
+  updateServerMetadata(state, serverName);
+  if (entry) saveMetadataCache({ version: 1, servers: { [serverName]: entry } });
+  notifyToolMetadataUpdated(state, serverName, "explicit-refresh");
+  publishMcpStatusSnapshot(state);
+  return entry;
+}
+
 /** Builds a server's cache entry from a connection's catalog and records it as this session's metadata. */
 function captureMetadata(
   state: McpExtensionState,
@@ -670,6 +775,12 @@ function captureMetadata(
   };
 
   (state.sessionMetadata ??= new Map()).set(serverName, entry);
+  try {
+    state.onSessionMetadata?.(serverName, entry);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    logger.debug(`MCP: session metadata observer failed for ${serverName}: ${message}`);
+  }
   seedObservedOutputs(state, serverName, entry);
   return entry;
 }
@@ -726,9 +837,15 @@ export async function lazyConnect(state: McpExtensionState, serverName: string, 
   const ownedSignal = combineAbortSignals(state.owner?.signal, signal);
   throwIfAborted(ownedSignal);
   const connection = state.manager.getConnection(serverName);
-  if (connection?.status === "needs-auth") {
+  if (connection?.status === "needs-auth"
+    && hasPendingAuth(serverName, state.authStorageOptions, state.oauthRuntime ?? undefined)) {
+    // A user-initiated interactive flow owns this needs-auth episode right
+    // now; racing it from a tool call would create competing OAuth owners.
     return false;
   }
+  // Otherwise a needs-auth route may be satisfiable again after an
+  // out-of-band re-auth (settings probe, another chat): fall through to the
+  // normal connect path, which re-reads the shared credential store.
   if (connection?.status === "connected") {
     await state.manager.ensureListen?.(serverName, connection);
     updateServerMetadata(state, serverName);
@@ -737,7 +854,7 @@ export async function lazyConnect(state: McpExtensionState, serverName: string, 
   }
 
   const failedAgo = getFailureAgeSeconds(state, serverName);
-  if (failedAgo !== null) return false;
+  if (failedAgo !== null && connection?.status !== "needs-auth") return false;
 
   const definition = state.config.mcpServers[serverName];
   if (!definition || isServerDisabled(definition)) return false;
@@ -747,7 +864,9 @@ export async function lazyConnect(state: McpExtensionState, serverName: string, 
       const status = formatMcpStatus(state.config, `connecting to ${serverName}...`);
       state.ui.setStatus("mcp", status);
     }
-    const newConnection = await state.manager.connect(serverName, definition, ownedSignal);
+    const newConnection = connection?.status === "needs-auth"
+      ? await state.manager.reconnect(serverName, definition, connection, ownedSignal)
+      : await state.manager.connect(serverName, definition, ownedSignal);
     if (newConnection.status === "needs-auth") {
       return false;
     }

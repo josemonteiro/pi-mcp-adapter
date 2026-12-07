@@ -227,7 +227,7 @@ class McpSetupPanelView implements Component {
     private readonly theme: McpPanelTheme,
   ) {}
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     const panelWidth = Math.max(MIN_PANEL_WIDTH, width);
     const innerWidth = panelWidth - 2;
     const contentWidth = innerWidth - INSET * 2;
@@ -1020,7 +1020,7 @@ export class McpSetupPanel {
     };
   }
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     return this.view.render(width);
   }
 

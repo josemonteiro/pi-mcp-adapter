@@ -4,7 +4,6 @@ import { dirname } from "node:path";
 import { getAgentPath } from "./agent-dir.ts";
 import { createHash } from "node:crypto";
 import { isBuiltInAgentPlugin } from "./agent-plugin-provenance.ts";
-import { getToolUiResourceUri } from "./ui-app-bridge-helpers.ts";
 import type {
   CachedPrompt,
   CachedResource,
@@ -24,7 +23,6 @@ import { createToolSelectorCandidateIndex, formatPromptCommandName, formatToolNa
 import { resourceNameToToolName } from "./resource-tools.ts";
 import {
   extractToolAnnotations,
-  extractToolUiStreamMode,
   interpolateEnvRecord,
   interpolateEnvVars,
   resolveBearerToken,
@@ -327,9 +325,9 @@ export function reconstructToolMetadata(
       description: tool.description ?? "",
       ...(tool.inputSchema !== undefined ? { inputSchema: tool.inputSchema } : {}),
       ...(tool.outputSchema !== undefined ? { outputSchema: tool.outputSchema } : {}),
-      ...(tool.uiResourceUri !== undefined ? { uiResourceUri: tool.uiResourceUri } : {}),
+      // Host MCP UI disable: cached UI metadata never reconstructs into tool
+      // metadata. Remove when the harness supports MCP Apps.
       ...(tool.uiVisibility !== undefined ? { uiVisibility: tool.uiVisibility } : {}),
-      ...(tool.uiStreamMode !== undefined ? { uiStreamMode: tool.uiStreamMode } : {}),
       ...(annotations !== undefined ? { annotations } : {}),
     });
   }
@@ -380,21 +378,19 @@ export function createCachedToolSelectorCandidateIndex(
 }
 
 export function serializeTools(tools: McpTool[]): CachedTool[] {
+  // Host MCP UI disable: UI resource metadata is never persisted. Remove when
+  // the harness supports MCP Apps.
   return tools
     .filter(t => t?.name)
     .map(t => {
-      const uiResourceUri = tryGetToolUiResourceUri(t);
       const uiVisibility = extractUiToolVisibility(t._meta);
-      const uiStreamMode = extractToolUiStreamMode(t._meta);
       const annotations = extractToolAnnotations(t.annotations);
       return {
         name: t.name,
         ...(t.description !== undefined ? { description: t.description } : {}),
         ...(t.inputSchema !== undefined ? { inputSchema: t.inputSchema } : {}),
         ...(t.outputSchema !== undefined ? { outputSchema: t.outputSchema } : {}),
-        ...(uiResourceUri !== undefined ? { uiResourceUri } : {}),
         ...(uiVisibility !== undefined ? { uiVisibility } : {}),
-        ...(uiStreamMode !== undefined ? { uiStreamMode } : {}),
         ...(annotations !== undefined ? { annotations } : {}),
       };
     });
@@ -455,10 +451,3 @@ export function reconstructPromptMetadata(
   });
 }
 
-function tryGetToolUiResourceUri(tool: McpTool): string | undefined {
-  try {
-    return getToolUiResourceUri({ _meta: tool._meta });
-  } catch {
-    return undefined;
-  }
-}

@@ -3,7 +3,16 @@ import { copyToClipboard, type Theme } from "@earendil-works/pi-coding-agent";
 import { createPanelKeys, type PanelKeybindings, type PanelKeys } from "./panel-keys.ts";
 import { createMcpPanelTheme, McpPanelFrame, type McpPanelTheme } from "./mcp-panel-theme.ts";
 import { describeIgnoredSettings, getToolNameCandidates, isServerDisabled, isToolAllowed, resolveToolPrefix } from "./types.ts";
-import type { McpConfig, McpPanelCallbacks, McpPanelResult, ServerEntry, ServerProvenance, ToolPrefix } from "./types.ts";
+import type {
+  McpConfig,
+  McpExternalCatalogEntry,
+  McpExternalCatalogSnapshot,
+  McpPanelCallbacks,
+  McpPanelResult,
+  ServerEntry,
+  ServerProvenance,
+  ToolPrefix,
+} from "./types.ts";
 import { resourceNameToToolName } from "./resource-tools.ts";
 import { sanitizeTerminalText, stripOscSequences } from "./utils.ts";
 import { isServerCacheValid, type MetadataCache, type ServerCacheEntry, type CachedTool } from "./metadata-cache.ts";
@@ -72,19 +81,33 @@ function estimateTokens(tool: CachedTool): number {
 
 type ConnectionStatus = "connected" | "idle" | "failed" | "needs-auth" | "connecting" | "blocked" | "disabled";
 
+function externalConnectionStatus(status: McpExternalCatalogEntry["status"]): ConnectionStatus {
+  switch (status) {
+    case "connected":
+    case "org-managed":
+      return "connected";
+    case "disconnected":
+      return "needs-auth";
+    case "error":
+    case "unavailable":
+      return "failed";
+  }
+}
+
 interface ToolState {
   name: string;
   description: string;
   isDirect: boolean;
   wasDirect: boolean;
   estimatedTokens: number;
+  external?: boolean;
 }
 
 interface ServerState {
   name: string;
   summary: string | undefined;
   expanded: boolean;
-  source: "user" | "project" | "import";
+  source: "user" | "project" | "import" | "external";
   importKind?: string;
   ignoredSettings?: string;
   signInProvider?: string;
@@ -99,6 +122,14 @@ interface ServerState {
   directCount: number;
   directTokens: number;
   hasCachedData: boolean;
+  externalCatalogId?: string;
+  externalEntryId?: string;
+  externalCatalogTitle?: string;
+  authKey?: string;
+  statusLabel?: string;
+  canAuthenticate?: boolean;
+  canDisconnect?: boolean;
+  groupTitle?: string;
 }
 
 interface VisibleItem {
@@ -138,7 +169,7 @@ class McpPanelView implements Component {
     private readonly theme: McpPanelTheme,
   ) {}
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     const panelWidth = Math.max(0, width);
     const innerWidth = Math.max(0, panelWidth - 2);
     const state = this.getState();
@@ -197,6 +228,9 @@ class McpPanelView implements Component {
         if (!server) continue;
 
         if (item.type === "server") {
+          if (server.groupTitle) {
+            this.addRow(this.theme.bold(sanitizeDisplayText(server.groupTitle)), innerWidth);
+          }
           this.addRow(this.renderServerRow(state, server, isCursor), innerWidth);
           if (server.expanded && server.summary) {
             this.addRow(`    ${this.theme.description(sanitizeDisplayText(server.summary))}`, innerWidth);
@@ -362,6 +396,10 @@ class McpPanelView implements Component {
 
     const directCount = server.directCount;
     const totalCount = server.tools.length;
+    if (server.source === "external") {
+      const toolInfo = totalCount > 0 ? `${totalCount} tools` : "no tools";
+      return `${prefix}   ${name}  ${this.theme.description(toolInfo)}${statusLabel}`;
+    }
     let toggleIcon = this.theme.description("○");
     if (directCount === totalCount && totalCount > 0) {
       toggleIcon = this.theme.direct("●");
@@ -421,7 +459,13 @@ class McpPanelView implements Component {
   }
 
   private renderConnectionStatus(state: McpPanelViewState, server: ServerState): string {
-    if (state.authInFlight === server.name) return `  ${this.theme.needsAuth("authenticating")}`;
+    if (state.authInFlight === (server.authKey ?? server.name)) return `  ${this.theme.needsAuth("authenticating")}`;
+    if (server.statusLabel) {
+      const label = sanitizeDisplayText(server.statusLabel);
+      if (server.connectionStatus === "failed") return `  ${this.theme.cancel(label)}`;
+      if (server.connectionStatus === "needs-auth") return `  ${this.theme.needsAuth(label)}`;
+      return `  ${this.theme.description(label)}`;
+    }
     if (server.connectionStatus === "blocked") return `  ${this.theme.needsAuth("blocked by project trust")}`;
     if (server.disabled) return `  ${this.theme.description("disabled")}`;
     if (server.connectionStatus === "needs-auth") return `  ${this.theme.needsAuth("needs auth")}`;
@@ -433,7 +477,7 @@ class McpPanelView implements Component {
   }
 
   private renderToolRow(tool: ToolState, isCursor: boolean, innerWidth: number): string {
-    const toggleIcon = tool.isDirect ? this.theme.direct("●") : this.theme.description("○");
+    const toggleIcon = tool.external ? " " : tool.isDirect ? this.theme.direct("●") : this.theme.description("○");
     const cursor = isCursor ? this.theme.selected("▸") : " ";
     const toolName = sanitizeDisplayText(tool.name);
     const description = sanitizeDisplayText(tool.description);
@@ -453,6 +497,7 @@ class McpPanel {
   private noticeLines: string[];
   private prefix: ToolPrefix;
   private servers: ServerState[] = [];
+  private externalCatalogs: McpExternalCatalogSnapshot[];
   private cursorIndex = 0;
   private nameQuery = "";
   private descSearchActive = false;
@@ -489,6 +534,7 @@ class McpPanel {
     this.keys = createPanelKeys(options.keybindings);
     this.view = new McpPanelView(() => this.getViewState(), createMcpPanelTheme(options.theme));
     this.prefix = config.settings?.toolPrefix ?? "server";
+    this.externalCatalogs = callbacks.externalCatalogs ?? [];
 
     for (const [serverName, definition] of Object.entries(config.mcpServers)) {
       if (this.authOnly && !callbacks.canAuthenticate(serverName)) continue;
@@ -570,6 +616,13 @@ class McpPanel {
       });
     }
 
+    for (const catalog of this.externalCatalogs) {
+      for (const entry of catalog.entries) {
+        if (this.authOnly && !entry.canAuthenticate) continue;
+        this.servers.push(this.buildExternalServer(catalog, entry));
+      }
+    }
+    this.assignGroupTitles();
     this.rebuildVisibleItems();
     this.resetInactivityTimeout();
   }
@@ -587,6 +640,75 @@ class McpPanel {
       clearTimeout(this.inactivityTimeout);
       this.inactivityTimeout = null;
     }
+  }
+
+  private buildExternalServer(catalog: McpExternalCatalogSnapshot, entry: McpExternalCatalogEntry): ServerState {
+    const tools: ToolState[] = entry.tools.map((tool) => ({
+      name: tool.name,
+      description: tool.description ?? "",
+      isDirect: false,
+      wasDirect: false,
+      estimatedTokens: estimateTokens({ name: tool.name, description: tool.description ?? "" }),
+      external: true,
+    }));
+    return {
+      name: entry.name,
+      summary: entry.description,
+      expanded: false,
+      source: "external",
+      externalCatalogId: catalog.id,
+      externalEntryId: entry.id,
+      externalCatalogTitle: catalog.title,
+      authKey: `external:${catalog.id}:${entry.id}`,
+      ...(entry.statusLabel !== undefined
+        ? { statusLabel: entry.statusLabel }
+        : entry.status === "connected" || entry.status === "org-managed"
+          ? { statusLabel: entry.status }
+          : entry.status === "error" || entry.status === "unavailable"
+            ? { statusLabel: entry.status }
+            : {}),
+      canAuthenticate: entry.canAuthenticate === true,
+      canDisconnect: entry.canDisconnect === true,
+      exposeResources: false,
+      disabled: false,
+      wasDisabled: false,
+      connectionStatus: externalConnectionStatus(entry.status),
+      failureMessage: entry.errorMessage ?? null,
+      tools,
+      directCount: 0,
+      directTokens: 0,
+      hasCachedData: true,
+    };
+  }
+
+  private assignGroupTitles(): void {
+    for (const server of this.servers) delete server.groupTitle;
+    const hasExternal = this.servers.some((server) => server.source === "external");
+    if (!hasExternal) return;
+    const firstLocal = this.servers.find((server) => server.source !== "external");
+    if (firstLocal) firstLocal.groupTitle = "MCP Servers";
+    const seen = new Set<string>();
+    for (const server of this.servers) {
+      if (server.source !== "external" || !server.externalCatalogId || seen.has(server.externalCatalogId)) continue;
+      seen.add(server.externalCatalogId);
+      server.groupTitle = server.externalCatalogTitle ?? "External";
+    }
+  }
+
+  private replaceExternalCatalog(snapshot: McpExternalCatalogSnapshot): void {
+    const catalogIndex = this.externalCatalogs.findIndex((catalog) => catalog.id === snapshot.id);
+    if (catalogIndex >= 0) this.externalCatalogs[catalogIndex] = snapshot;
+    else this.externalCatalogs.push(snapshot);
+    this.servers = this.servers.filter(
+      (server) => !(server.source === "external" && server.externalCatalogId === snapshot.id),
+    );
+    for (const entry of snapshot.entries) {
+      if (this.authOnly && !entry.canAuthenticate) continue;
+      this.servers.push(this.buildExternalServer(snapshot, entry));
+    }
+    this.assignGroupTitles();
+    this.rebuildVisibleItems();
+    this.cursorIndex = Math.min(this.cursorIndex, Math.max(0, this.visibleItems.length - 1));
   }
 
   private rebuildVisibleItems(): void {
@@ -638,13 +760,16 @@ class McpPanel {
   }
 
   private updateDirty(): void {
-    this.dirty = this.servers.some((s) => s.disabled !== s.wasDisabled || s.tools.some((t) => t.isDirect !== t.wasDirect));
+    this.dirty = this.servers.some(
+      (s) => s.source !== "external" && (s.disabled !== s.wasDisabled || s.tools.some((t) => t.isDirect !== t.wasDirect)),
+    );
   }
 
   private buildResult(): McpPanelResult {
     const changes = new Map<string, true | string[] | false>();
     const disabledChanges = new Map<string, boolean>();
     for (const server of this.servers) {
+      if (server.source === "external") continue;
       if (server.disabled !== server.wasDisabled) {
         disabledChanges.set(server.name, server.disabled);
       }
@@ -761,7 +886,7 @@ class McpPanel {
         this.cursorIndex = Math.min(this.cursorIndex, Math.max(0, this.visibleItems.length - 1));
       } else if (item.toolIndex !== undefined) {
         const tool = server.tools[item.toolIndex];
-        if (!tool) return;
+        if (!tool || tool.external) return;
         this.toggleToolDirect(server, tool);
         if (tool.isDirect && server.source === "import") {
           this.importNotice = `Imported from ${sanitizeDisplayText(server.importKind ?? "external")} — will copy to adapter config on save`;
@@ -790,6 +915,10 @@ class McpPanel {
       if (!item || item.type !== "server" || this.authOnly) return;
       const server = this.servers[item.serverIndex];
       if (!server || server.connectionStatus === "blocked") return;
+      if (server.source === "external") {
+        this.disconnectExternalEntry(server);
+        return;
+      }
       server.disabled = !server.disabled;
       this.updateDirty();
       this.tui.requestRender();
@@ -867,8 +996,106 @@ class McpPanel {
     }
   }
 
+  private applyExternalEntries(server: ServerState, entries: McpExternalCatalogEntry[]): void {
+    if (!server.externalCatalogId) return;
+    this.replaceExternalCatalog({
+      id: server.externalCatalogId,
+      title: server.externalCatalogTitle ?? "External",
+      entries,
+    });
+  }
+
+  private async authenticateExternalEntry(server: ServerState): Promise<void> {
+    if (this.authInFlight) return;
+    const name = sanitizeDisplayText(server.name);
+    if (!server.canAuthenticate || !this.callbacks.authenticateExternal || !server.externalCatalogId || !server.externalEntryId) {
+      this.authNotice = `${name} does not support interactive authentication.`;
+      this.tui.requestRender();
+      return;
+    }
+    const authKey = server.authKey ?? server.name;
+    this.authInFlight = authKey;
+    this.authNotice = `Authenticating ${name}...`;
+    this.tui.requestRender();
+    try {
+      const result = await this.callbacks.authenticateExternal(server.externalCatalogId, server.externalEntryId);
+      if (result.ok) {
+        if (result.entries) this.applyExternalEntries(server, result.entries);
+        this.authNotice = `OAuth finished for ${name}.`;
+      } else {
+        const message = sanitizeDisplayText(result.message ?? "");
+        this.authNotice = `OAuth failed for ${name}${message ? `: ${message}` : "."}`;
+      }
+    } catch (error) {
+      const message = sanitizeDisplayText(error instanceof Error ? error.message : String(error));
+      this.authNotice = `OAuth failed for ${name}: ${message}`;
+    } finally {
+      if (this.authInFlight === authKey) this.authInFlight = null;
+      this.tui.requestRender();
+    }
+  }
+
+  private async refreshExternalEntry(server: ServerState): Promise<void> {
+    if (this.authInFlight || !server.externalCatalogId || !server.externalEntryId) return;
+    const name = sanitizeDisplayText(server.name);
+    if (!this.callbacks.refreshExternalCatalog) {
+      this.authNotice = `${name} cannot be refreshed.`;
+      this.tui.requestRender();
+      return;
+    }
+    const authKey = server.authKey ?? server.name;
+    this.authInFlight = authKey;
+    this.authNotice = `Refreshing ${name}...`;
+    this.tui.requestRender();
+    try {
+      const snapshot = await this.callbacks.refreshExternalCatalog(server.externalCatalogId, server.externalEntryId);
+      if (snapshot) this.replaceExternalCatalog(snapshot);
+      this.authNotice = `${name} refreshed.`;
+    } catch (error) {
+      const message = sanitizeDisplayText(error instanceof Error ? error.message : String(error));
+      this.authNotice = `Refresh failed for ${name}: ${message}`;
+    } finally {
+      if (this.authInFlight === authKey) this.authInFlight = null;
+      this.tui.requestRender();
+    }
+  }
+
+  private async disconnectExternalEntry(server: ServerState): Promise<void> {
+    if (this.authInFlight) return;
+    const name = sanitizeDisplayText(server.name);
+    if (!server.canDisconnect || !this.callbacks.disconnectExternal || !server.externalCatalogId || !server.externalEntryId) {
+      this.authNotice = `${name} does not support disconnect.`;
+      this.tui.requestRender();
+      return;
+    }
+    const authKey = server.authKey ?? server.name;
+    this.authInFlight = authKey;
+    this.authNotice = `Disconnecting ${name}...`;
+    this.tui.requestRender();
+    try {
+      const result = await this.callbacks.disconnectExternal(server.externalCatalogId, server.externalEntryId);
+      if (result.ok) {
+        if (result.entries) this.applyExternalEntries(server, result.entries);
+        this.authNotice = `Disconnected ${name}. Local access was removed; the provider grant may remain.`;
+      } else {
+        const message = sanitizeDisplayText(result.message ?? "");
+        this.authNotice = `Disconnect failed for ${name}${message ? `: ${message}` : "."}`;
+      }
+    } catch (error) {
+      const message = sanitizeDisplayText(error instanceof Error ? error.message : String(error));
+      this.authNotice = `Disconnect failed for ${name}: ${message}`;
+    } finally {
+      if (this.authInFlight === authKey) this.authInFlight = null;
+      this.tui.requestRender();
+    }
+  }
+
   private authenticateServer(server: ServerState): void {
     if (this.authInFlight) return;
+    if (server.source === "external") {
+      this.authenticateExternalEntry(server);
+      return;
+    }
     if (server.connectionStatus === "connecting" || server.connectionStatus === "disabled" || server.connectionStatus === "blocked") return;
     const serverName = sanitizeDisplayText(server.name);
     if (server.signInProvider !== undefined) {
@@ -880,7 +1107,7 @@ class McpPanel {
       return;
     }
 
-    this.authInFlight = server.name;
+    this.authInFlight = server.authKey ?? server.name;
     this.authNotice = `Authenticating ${serverName}...`;
     this.tui.requestRender();
 
@@ -908,6 +1135,10 @@ class McpPanel {
   }
 
   private reconnectServer(server: ServerState, options: { afterAuth?: boolean } = {}): void {
+    if (server.source === "external") {
+      void this.refreshExternalEntry(server);
+      return;
+    }
     if (server.connectionStatus === "connecting" || server.connectionStatus === "disabled" || server.connectionStatus === "blocked") return;
     const serverName = sanitizeDisplayText(server.name);
     server.connectionStatus = "connecting";
@@ -943,7 +1174,7 @@ class McpPanel {
   private toggleItem(item: VisibleItem): void {
     if (this.authOnly) return;
     const server = this.servers[item.serverIndex];
-    if (!server) return;
+    if (!server || server.source === "external") return;
     if (item.type === "server") {
       const newState = !server.tools.every((t) => t.isDirect);
       if (server.source === "import" && newState) {
@@ -968,6 +1199,7 @@ class McpPanel {
   }
 
   private toggleToolDirect(server: ServerState, tool: ToolState): void {
+    if (tool.external) return;
     tool.isDirect = !tool.isDirect;
     server.directCount += tool.isDirect ? 1 : -1;
     server.directTokens += tool.isDirect ? tool.estimatedTokens : -tool.estimatedTokens;
@@ -1125,7 +1357,7 @@ class McpPanel {
     };
   }
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     return this.view.render(width);
   }
 

@@ -127,6 +127,18 @@ export function setOAuthCallbackPath(path: string): void {
   oauthCallbackPath = path.startsWith("/") ? path : `/${path}`
 }
 
+// Kimchi: host hook applied to every authorize URL after the server's own
+// authorizationParams, so a host only fills in what config left unset. Receives the discovery state saved for this flow, so a
+// host can add offline-access request parameters without network calls.
+// Removal: upstream first-class offline-access support.
+export type AuthorizationUrlTransform = (url: URL, discovery: OAuthDiscoveryState | undefined) => URL
+
+let authorizationUrlTransform: AuthorizationUrlTransform = (url) => url
+
+export function setAuthorizationUrlTransform(transform: AuthorizationUrlTransform): void {
+  authorizationUrlTransform = transform
+}
+
 /** Configuration options for OAuth */
 export interface McpOAuthConfig {
   grantType?: "authorization_code" | "client_credentials"
@@ -224,7 +236,7 @@ async function loadConfiguredDiscoveryState(
   fetchFn: FetchLike,
 ): Promise<OAuthDiscoveryState> {
   const response = await fetchFn(metadataUrl, {
-    headers: { accept: "application/json" },
+    headers: { accept: "application/json, text/event-stream" },
   })
   if (!response.ok) {
     await response.text().catch(() => {})
@@ -411,9 +423,17 @@ export class McpOAuthProvider implements OAuthClientProvider {
         : undefined
       if (issuer && (storedClient?.issuer !== issuer || storedClient.configPreRegistered !== true)) {
         this.throwIfInactive()
+        // Preserve the stored registration's redirect URIs: pre-registered
+        // clients must keep receiving the URI their registration was created
+        // with (see the stored-redirect-URI-reuse note in mcp-auth-flow).
         updateClientInfo(
           this.serverName,
-          { clientId: this.config.clientId, issuer, configPreRegistered: true },
+          {
+            clientId: this.config.clientId,
+            issuer,
+            configPreRegistered: true,
+            ...(storedClient?.redirectUris !== undefined ? { redirectUris: storedClient.redirectUris } : {}),
+          },
           this.serverUrl,
           this.storageOptions,
         )
@@ -628,7 +648,12 @@ export class McpOAuthProvider implements OAuthClientProvider {
       )
     }
     // URL is passed to callback, not logged (may contain sensitive params)
-    await this.callbacks.onRedirect(addAuthorizationParams(authorizationUrl, this.config.authorizationParams))
+    await this.callbacks.onRedirect(
+      authorizationUrlTransform(
+        addAuthorizationParams(authorizationUrl, this.config.authorizationParams),
+        this.flowDiscoveryState,
+      ),
+    )
   }
 
   /**
@@ -755,6 +780,17 @@ export class McpOAuthProvider implements OAuthClientProvider {
         this.flowDiscoveryState = undefined
         break
     }
+  }
+
+  /**
+   * True when the SDK orchestrator's recovery path invalidated the stored
+   * tokens through this provider — i.e. a recoverable OAuth error from the
+   * invalid_grant family occurred and a fresh authorization was attempted.
+   * Polling shared storage for a token another session rotated is only
+   * useful then; unrelated failures must not pay the poll delay.
+   */
+  tokensInvalidatedByRecovery(): boolean {
+    return this.invalidatedAccessToken !== undefined
   }
 
   /**

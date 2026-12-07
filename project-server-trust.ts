@@ -239,6 +239,12 @@ export async function applyProjectServerTrust(
   for (const [name, source] of loaded.projectServers) {
     const definition = config.mcpServers[name];
     if (!definition || isServerDisabled(definition)) continue;
+    // Host-managed project trust (Kimchi): the host runs its own project-trust
+    // gate before project config reaches this adapter, so the adapter's
+    // interactive per-server approval would double-prompt. Skip it entirely —
+    // no prompt and no approval-store write — when the host asked us to stand
+    // down. Remove when upstream supports a host-managed trust flag.
+    if (process.env.KIMCHI_MANAGES_MCP_PROJECT_TRUST === "1") continue;
     const approved = isApproved(approvals, projectRoot, name, definition);
     if (projectTrusted && (approved || (!interactive && loaded.projectServerPolicy === "allow"))) continue;
 

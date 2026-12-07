@@ -163,6 +163,24 @@ function htmlError(error: string): string {
   })
 }
 
+// Inactive-callback page; part of the loopback-capture patch (getkimchi/kimchi#1284).
+// Served only when a callback carries a state that belongs to no active flow and
+// has no completion tombstone: expired, superseded, or bogus. States that belong
+// to a recently completed flow instead replay the success page (see
+// markAuthStateCompleted). Rejecting the code with HTTP 400 stays; the copy is
+// neutral, since the CSRF framing alarms users for a benign, expected landing.
+// Fold into the same upstream proposal.
+function htmlAuthInactive(): string {
+  const app = escapeHtml(getAppName())
+  return page({
+    title: `${app} — Authorization No Longer Active`,
+    heading: "Authorization No Longer Active",
+    body: `This authorization link is no longer valid. It may have expired or been superseded by a newer attempt — start authorization again from <span class="app">${app}</span>.`,
+    icon: CROSS_ICON,
+    tone: "bad",
+  })
+}
+
 /** Result of a successful OAuth callback */
 export interface OAuthCallbackResult {
   code: string
@@ -188,6 +206,49 @@ const reservedAuthStates = new Set<string>()
 
 /** Timeout for callback completion (5 minutes) */
 const CALLBACK_TIMEOUT_MS = 5 * 60 * 1000
+
+// Completed-state tombstones: an oauth state whose flow finished replays the
+// success page when the same callback URL fires again (browser double-fire,
+// tab restore, losing side of the paste race). Process-level with a lazy TTL,
+// so entries survive listener restarts and no timer keeps the process alive.
+const COMPLETED_STATE_TTL_MS = 10 * 60 * 1000
+const COMPLETED_STATES_MAX = 100
+const completedAuthStates = new Map<string, number>() // oauth state -> expiresAt (ms epoch)
+
+/** Marks an oauth state as recently completed so replayed callbacks show the success page. */
+export function markAuthStateCompleted(oauthState: string): void {
+  const now = Date.now()
+  for (const [state, expiresAt] of completedAuthStates) {
+    if (expiresAt <= now) completedAuthStates.delete(state)
+  }
+  completedAuthStates.set(oauthState, now + COMPLETED_STATE_TTL_MS)
+  while (completedAuthStates.size > COMPLETED_STATES_MAX) {
+    const oldest = completedAuthStates.keys().next().value
+    if (oldest === undefined) break
+    completedAuthStates.delete(oldest)
+  }
+}
+
+export function isAuthStateRecentlyCompleted(state: string): boolean {
+  const expiresAt = completedAuthStates.get(state)
+  if (expiresAt === undefined) return false
+  if (expiresAt <= Date.now()) {
+    completedAuthStates.delete(state)
+    return false
+  }
+  return true
+}
+
+/** A no-pending callback either replays the success page (completed state) or gets the inactive error page. */
+function serveCompletedOrInactive(res: ServerResponse, state: string): void {
+  if (isAuthStateRecentlyCompleted(state)) {
+    res.writeHead(200, { "Content-Type": "text/html" })
+    res.end(htmlSuccess())
+    return
+  }
+  res.writeHead(400, { "Content-Type": "text/html" })
+  res.end(htmlAuthInactive())
+}
 
 interface EnsureCallbackServerOptions {
   strictPort?: boolean
@@ -233,9 +294,7 @@ function handleRequest(req: IncomingMessage, res: ServerResponse): void {
   // Handle OAuth errors only for a state that belongs to an active flow.
   if (error) {
     if (!pending && !isReserved) {
-      const errorMsg = "Invalid or expired state parameter - potential CSRF attack"
-      res.writeHead(400, { "Content-Type": "text/html" })
-      res.end(htmlError(errorMsg))
+      serveCompletedOrInactive(res, state)
       return
     }
 
@@ -255,9 +314,7 @@ function handleRequest(req: IncomingMessage, res: ServerResponse): void {
 
   // Validate state parameter
   if (!pending && !isReserved) {
-    const errorMsg = "Invalid or expired state parameter - potential CSRF attack"
-    res.writeHead(400, { "Content-Type": "text/html" })
-    res.end(htmlError(errorMsg))
+    serveCompletedOrInactive(res, state)
     return
   }
 
@@ -274,7 +331,11 @@ function handleRequest(req: IncomingMessage, res: ServerResponse): void {
     return
   }
 
-  // Clear timeout and resolve the pending promise
+  // Clear timeout and resolve the pending promise.
+  // NOTE: the completed-state tombstone is NOT recorded here — code delivery
+  // precedes the token exchange, and a failed exchange must not leave a
+  // tombstone serving "Authorization Successful". completeAuth() marks the
+  // state only after the exchange succeeds.
   clearTimeout(pending.timeout)
   pendingAuths.delete(state)
   pending.resolve({ code, ...(iss !== null ? { iss } : {}) })

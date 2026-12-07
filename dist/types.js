@@ -103,36 +103,62 @@ export function describeIgnoredSettings(provenance) {
     const file = provenance.ignoredSettingsSource === "opencode" ? "OpenCode" : "Pi mcp.json";
     return `Ignored ${file} settings: ${provenance.ignoredSettings.join(", ")}`;
 }
+// Host tool-name compatibility; tracking: getkimchi/kimchi#1168 (sanitize MCP
+// tool names to the provider pattern). Remove when upstream sanitizes both name
+// parts and caps wire names at the 128-char provider limit.
+export const MAX_TOOL_NAME_LENGTH = 128;
+const INVALID_TOOL_NAME_CHAR = /[^a-zA-Z0-9_-]/g;
+function sanitizeNamePart(value) {
+    return value.replace(INVALID_TOOL_NAME_CHAR, "_");
+}
 /**
  * Get server prefix based on tool prefix mode.
  */
-function sanitizeServerPrefix(serverName, preserveProviderValid = true) {
-    const validCharacters = preserveProviderValid ? /^[A-Za-z0-9_-]$/ : /^[A-Za-z0-9]$/;
-    return Array.from(serverName, char => validCharacters.test(char) ? char : `_${char.codePointAt(0).toString(16)}_`).join("");
+function sanitizeServerPrefix(serverName) {
+    return sanitizeNamePart(serverName);
 }
 export function getServerPrefix(serverName, mode) {
     if (mode === "none")
         return "";
     if (mode === "short") {
-        let short = sanitizeServerPrefix(serverName.replace(/-?mcp$/i, ""));
+        let short = sanitizeNamePart(serverName.replace(/-?mcp$/i, "").replace(/-/g, "_"));
         if (!short)
             short = "mcp";
         return short;
     }
     if (mode === "mcp")
-        return `mcp__${sanitizeServerPrefix(serverName)}`;
-    return sanitizeServerPrefix(serverName);
+        return `mcp__${sanitizeNamePart(serverName.replace(/-/g, "_"))}`;
+    return sanitizeNamePart(serverName.replace(/-/g, "_"));
 }
+const warnedTruncatedNames = new Set();
 /**
- * Format a tool name with server prefix.
+ * Format a tool name with server prefix. The result always matches
+ * ^[a-zA-Z0-9_-]{1,128}$: structurally valid tool names pass through
+ * byte-for-byte (hyphens in the tool name are kept), anything else is replaced
+ * with "_". Overlong names are truncated — server prefix first, tool tail
+ * preserved so the model can still reference the tool — with a warning once
+ * per distinct original name.
  */
 export function formatToolName(toolName, serverName, prefix) {
-    const p = getServerPrefix(serverName, prefix);
-    const sanitized = toolName.replace(/\./g, "_");
-    if (p && sanitized.startsWith(`${p}_`) && sanitized.length > p.length + 1) {
-        return sanitized;
+    const serverPrefix = getServerPrefix(serverName, prefix);
+    const toolPart = sanitizeNamePart(toolName) || "tool";
+    if (serverPrefix && toolPart.startsWith(`${serverPrefix}_`) && toolPart.length > serverPrefix.length + 1) {
+        return truncateToolName(toolPart, toolPart);
     }
-    return p ? `${p}_${sanitized}` : sanitized;
+    const name = serverPrefix ? `${serverPrefix}_${toolPart}` : toolPart;
+    return truncateToolName(name, toolPart);
+}
+function truncateToolName(name, toolPart) {
+    if (name.length <= MAX_TOOL_NAME_LENGTH)
+        return name;
+    const limited = toolPart.length >= MAX_TOOL_NAME_LENGTH
+        ? toolPart.slice(0, MAX_TOOL_NAME_LENGTH)
+        : `${name.slice(0, MAX_TOOL_NAME_LENGTH - toolPart.length - 1)}_${toolPart}`;
+    if (!warnedTruncatedNames.has(name)) {
+        warnedTruncatedNames.add(name);
+        console.warn(`MCP: tool name "${name}" exceeds ${MAX_TOOL_NAME_LENGTH} chars; truncated to "${limited}" — may collide with similarly-named tools`);
+    }
+    return limited;
 }
 export function resolveToolPrefix(definition, globalPrefix) {
     return definition?.toolPrefix ?? globalPrefix ?? "server";
@@ -200,13 +226,17 @@ export function formatPromptCommandName(promptName, serverName, prefix) {
     return `mcp__${serverPart}__${sanitizePromptName(promptName)}`;
 }
 function getLegacyServerPrefix(serverName, mode) {
+    // Pre-sanitization era spellings (vendored ≤2.4.x adapter): only hyphens
+    // were replaced with "_", everything else passed through raw — including
+    // spaces, which is exactly the spelling users see in older provider error
+    // messages and write down in includeTools/excludeTools.
     if (mode === "none")
         return "";
     if (mode === "short")
-        return sanitizeServerPrefix(serverName.replace(/-?mcp$/i, ""), false) || "mcp";
+        return serverName.replace(/-?mcp$/i, "").replace(/-/g, "_") || "mcp";
     if (mode === "mcp")
-        return `mcp__${sanitizeServerPrefix(serverName, false)}`;
-    return sanitizeServerPrefix(serverName, false);
+        return `mcp__${serverName.replace(/-/g, "_")}`;
+    return serverName.replace(/-/g, "_");
 }
 function formatLegacyToolName(toolName, serverName, prefix) {
     const serverPrefix = getLegacyServerPrefix(serverName, prefix);
@@ -251,14 +281,27 @@ export function createToolSelectorCandidateIndex(allCurrentCandidates, additiona
         ...(additionalCurrentCandidatesByToolName ? { additionalCurrentCandidatesByToolName } : {}),
     };
 }
+// Host exclusion compatibility; tracking: getkimchi/kimchi#1168. Patterns
+// fuzzy-match the way master's fix did: hyphens and invalid characters
+// normalize to "_" on BOTH sides, so excludes written with the raw name (as
+// it appears in provider error messages) or the sanitized form both match.
+function normalizeSelectorValue(value) {
+    return value.replace(/[^a-zA-Z0-9_]/g, "_");
+}
 export function matchesToolPattern(candidates, patterns) {
     if (!Array.isArray(patterns) || patterns.length === 0)
         return false;
     for (const pattern of patterns) {
         if (typeof pattern !== "string")
             continue;
-        if (!pattern.includes("*") && !pattern.includes("?") && candidates.has(pattern)) {
-            return true;
+        if (!pattern.includes("*") && !pattern.includes("?")) {
+            if (candidates.has(pattern))
+                return true;
+            const normalized = normalizeSelectorValue(pattern);
+            for (const candidate of candidates) {
+                if (normalizeSelectorValue(candidate) === normalized)
+                    return true;
+            }
         }
         if ((pattern.includes("*") || pattern.includes("?")) && [...candidates].some(candidate => globToRegExp(pattern).test(candidate))) {
             return true;

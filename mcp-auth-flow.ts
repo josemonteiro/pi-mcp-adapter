@@ -8,6 +8,8 @@ import {
   auth as runSdkAuth,
   extractWWWAuthenticateParams,
   LATEST_PROTOCOL_VERSION,
+  OAuthError,
+  OAuthErrorCode,
   RegistrationRejectedError,
   UnauthorizedError,
   validateClientMetadataUrl,
@@ -15,6 +17,8 @@ import {
 } from "@modelcontextprotocol/client"
 import open from "open"
 import {
+  DEFAULT_OAUTH_CALLBACK_PATH,
+  getConfiguredOAuthCallbackPort,
   getOAuthCallbackPort,
   McpOAuthProvider,
   type McpOAuthConfig,
@@ -26,6 +30,8 @@ import {
   stopCallbackServer,
   stopCallbackServerIfIdle,
   releaseCallbackServer,
+  markAuthStateCompleted,
+  isAuthStateRecentlyCompleted,
 } from "./mcp-callback-server.ts"
 import {
   getAuthForUrl,
@@ -38,6 +44,8 @@ import {
   getAuthBaseDir,
   beginOAuthRevocation,
   captureOAuthAuthority,
+  invalidateAuthEntryCache,
+  type AuthEntry,
   OAuthCredentialStoreError,
   type AuthStorageOptions,
   type OAuthAuthority,
@@ -52,6 +60,12 @@ import { combineAbortSignals, isAbortError } from "./runtime-owner.ts"
 
 /** Auth status for a server */
 export type AuthStatus = "authenticated" | "expired" | "not_authenticated"
+
+// Token exchanges currently in flight, keyed by pending-auth key. Serializes
+// concurrent completions of the same flow (e.g. the callback listener racing
+// a pasted redirect URL) so only one exchange runs and both callers observe
+// the same result.
+const exchangesInFlight = new Map<string, Promise<AuthStatus>>()
 
 export interface McpOAuthRuntime {
   readonly signal: AbortSignal
@@ -94,6 +108,12 @@ type PendingAuth = {
   authorizationUrl: string
   manualRedirect: boolean
   manualCompletionController?: AbortController
+  /**
+   * True when a manual (remote https) redirect flow also captured a loopback
+   * callback listener, so the flow can complete either by paste or by the
+   * remote endpoint bouncing the browser down to the local callback server.
+   */
+  loopbackCapture?: boolean
   discovery: AuthDiscovery
   getHeaders: () => Headers
   authStorageOptions: AuthStorageOptions
@@ -344,7 +364,7 @@ async function probeAuthDiscovery(serverUrl: string, definition?: ServerEntry, s
         params: {
           protocolVersion: LATEST_PROTOCOL_VERSION,
           capabilities: {},
-          clientInfo: { name: "pi-mcp-adapter", version: "2.11.0" },
+          clientInfo: { name: "pi-mcp-adapter", version: "5.3.2" },
         },
       }),
       ...(discoverySignal ? { signal: discoverySignal } : {}),
@@ -461,7 +481,7 @@ export async function startAuth(
   definition?: ServerEntry,
   options: AuthenticateOptions = {},
   operationAuthority?: OAuthAuthority,
-): Promise<{ authorizationUrl: string }> {
+): Promise<{ authorizationUrl: string; loopbackCapture?: boolean }> {
   if (isServerDisabled(definition)) throw new Error(`MCP server "${serverName}" is disabled`)
   const authority = operationAuthority ?? captureOAuthAuthority(serverName)
   authority()
@@ -512,13 +532,58 @@ export async function startAuth(
   const existingPendingAuth = runtimeState.pendingAuths.get(getPendingAuthKey(serverName, authStorageOptions))
   if (existingPendingAuth?.serverUrl === serverUrl) {
     existingPendingAuth.authority()
-    return { authorizationUrl: existingPendingAuth.authorizationUrl }
+    return { authorizationUrl: existingPendingAuth.authorizationUrl, ...(existingPendingAuth.loopbackCapture ? { loopbackCapture: true } : {}) }
+  }
+
+  // Pre-registered clients must receive the redirect URI their registration was
+  // created with. The default loopback host changed from localhost to 127.0.0.1
+  // (upstream PR #712), so a registration stored by an earlier version now
+  // mismatches what servers such as Google pre-registered (Error 400:
+  // redirect_uri_mismatch). When the server is configured with a fixed
+  // clientId, reuse the stored registration's first redirect URI, or default to
+  // the localhost callback when nothing usable is stored; clients that register
+  // dynamically re-register instead and keep upstream's 127.0.0.1 default.
+  // Tracking: upstream issue pending at https://github.com/nicobailon/pi-mcp-adapter
+  // — remove when upstream prefers the stored registration's redirect URIs.
+  if (config.redirectUri === undefined && config.clientId !== undefined) {
+    let storedRedirectUri: string | undefined
+    try {
+      const storedForRedirect = await getAuthForUrl(serverName, serverUrl, authStorageOptions)
+      // Only the registration for THIS client may donate its redirect URI; a
+      // stale registration from a different client would send a URI the
+      // server never registered.
+      if (storedForRedirect?.clientInfo?.clientId !== config.clientId) throw new Error("stored client registration does not match the configured clientId")
+      const storedRedirectUris = storedForRedirect?.clientInfo?.redirectUris
+      const candidate = Array.isArray(storedRedirectUris) ? storedRedirectUris[0] : undefined
+      if (typeof candidate === "string" && candidate.length > 0) {
+        parseOAuthRedirectUri(candidate)
+        storedRedirectUri = candidate
+      }
+    } catch {
+      // Best effort: fall back to the default redirect URI below.
+    }
+    authority()
+    throwIfAborted(signal)
+    // No usable stored URI: a fixed-client registration predates this adapter's
+    // 127.0.0.1 default and typically lists only the localhost callback, so
+    // send that instead (what adapter 2.x sent). Use the configured port, not
+    // the currently bound one, which other flows rebind (setOAuthCallbackPort).
+    config.redirectUri = storedRedirectUri ?? `http://localhost:${getConfiguredOAuthCallbackPort()}${DEFAULT_OAUTH_CALLBACK_PATH}`
   }
 
   const redirectTarget = config.redirectUri !== undefined ? parseOAuthRedirectUri(config.redirectUri) : undefined
   const manualRedirect = redirectTarget?.mode === "manual"
   const oauthState = generateState()
 
+  // Loopback capture for remote (https) redirect URIs.
+  // Tracking: https://github.com/nicobailon/pi-mcp-adapter/issues (pending) — remove
+  // once upstream supports an opportunistic loopback listener for manual redirect
+  // flows. A pre-registered remote https redirect URI (for example a hosted bounce
+  // page that redirects the browser to the default loopback callback) normally
+  // completes by pasting the final callback URL. When that remote endpoint in fact
+  // bounces to the default loopback port/path, starting the local callback server
+  // lets the flow finish automatically; the paste prompt remains as a fallback.
+  let loopbackCapture = false
   if (!manualRedirect) {
     try {
       await ensureCallbackServer({
@@ -550,6 +615,18 @@ export async function startAuth(
         throw new AggregateError([error, cleanupError], "OAuth startup cleanup failed")
       }
       throw error
+    }
+  } else {
+    try {
+      await ensureCallbackServer({ strictPort: true, oauthState, reserveState: true })
+      authority()
+      throwIfAborted(signal)
+      loopbackCapture = true
+    } catch {
+      // The loopback endpoint is best-effort for remote redirect URIs: keep the
+      // manual paste flow when the default callback port/path is unavailable.
+      releaseCallbackServer(oauthState)
+      await stopCallbackServerIfIdle().catch(() => {})
     }
   }
 
@@ -612,13 +689,14 @@ export async function startAuth(
       authorizationUrl: capturedUrl.toString(),
       manualRedirect,
       ...(manualRedirect ? { manualCompletionController: new AbortController() } : {}),
+      ...(loopbackCapture ? { loopbackCapture: true } : {}),
       discovery,
       getHeaders,
       authStorageOptions,
       authority,
     }, oauthState, signal, generation)
     authority()
-    return { authorizationUrl: capturedUrl.toString() }
+    return { authorizationUrl: capturedUrl.toString(), ...(loopbackCapture ? { loopbackCapture: true } : {}) }
   } catch (error) {
     authProvider.deactivate()
     try {
@@ -901,6 +979,13 @@ export async function completeAuthFromInput(
     throw new Error("Paste the full OAuth callback URL, including its code and state parameters")
   }
   const parsed = parseAuthorizationRedirectInput(input, oauthState)
+  // Paste-after-completion: if the pasted state matches a flow that already
+  // exchanged its code (post-exchange tombstone), report success instead of
+  // failing with "No pending OAuth flow".
+  const pastedState = getSearchParamsFromInput(input.trim())?.get("state")
+  if (pastedState && isAuthStateRecentlyCompleted(pastedState)) {
+    return "authenticated"
+  }
   return completeAuth(serverName, parsed, options)
 }
 
@@ -921,6 +1006,13 @@ export async function completeAuth(
   const signal = combineAbortSignals(runtime.signal, options.signal)
   throwIfAborted(signal)
   const key = getPendingAuthKey(serverName, fallbackAuthStorageOptions)
+  // Serialize concurrent exchanges of the same flow (listener vs paste race):
+  // the second caller awaits the first caller's in-flight exchange.
+  const inFlight = exchangesInFlight.get(key)
+  if (inFlight) {
+    return inFlight
+  }
+  const doCompleteAuth = async (): Promise<AuthStatus> => {
   const pendingAuth = runtimeState.pendingAuths.get(key)
   const authStorageOptions = pendingAuth?.authStorageOptions ?? fallbackAuthStorageOptions
   if (!pendingAuth) {
@@ -965,6 +1057,9 @@ export async function completeAuth(
     if (result !== "AUTHORIZED") {
       throw new UnauthorizedError("Failed to authorize")
     }
+    if (oauthState) {
+      markAuthStateCompleted(oauthState)
+    }
     return "authenticated"
   } catch (error) {
     caughtError = error
@@ -981,6 +1076,14 @@ export async function completeAuth(
       }
       if (caughtError === undefined) pendingAuth.authority()
     }
+  }
+  }
+  const exchange = doCompleteAuth()
+  exchangesInFlight.set(key, exchange)
+  try {
+    return await exchange
+  } finally {
+    exchangesInFlight.delete(key)
   }
 }
 
@@ -1045,7 +1148,7 @@ export async function authenticate(
       if (!pendingAuth) {
         throw new Error(`No pending OAuth flow for server: ${serverName}`)
       }
-      if (pendingAuth.manualRedirect && !options.onAuthorizationInput) {
+      if (pendingAuth.manualRedirect && !pendingAuth.loopbackCapture && !options.onAuthorizationInput) {
         throw new Error(
           `OAuth for ${serverName} uses a remote redirect URI. Complete it with auth-start/auth-complete or /mcp-auth.`,
         )
@@ -1053,7 +1156,7 @@ export async function authenticate(
 
       // Register the localhost callback before opening the browser. Remote
       // pre-registered callbacks are completed by pasting their full URL.
-      const callbackPromise: Promise<AuthorizationCodeInput> = pendingAuth.manualRedirect
+      const callbackPromise: Promise<AuthorizationCodeInput> = pendingAuth.manualRedirect && !pendingAuth.loopbackCapture
         ? waitForManualCompletionCancellation(pendingAuth.manualCompletionController!.signal)
         : waitForCallback(oauthState)
       void callbackPromise.catch(() => {})
@@ -1121,6 +1224,46 @@ export async function authenticate(
   }
 }
 
+/** Upper bound on refresh attempts when the shared store keeps advancing
+ * under this session (chained rotations); each retry is only issued when the
+ * poll found a token different from the last one presented, so a genuinely
+ * revoked token can never loop here. */
+const ROTATION_RECOVERY_MAX_ATTEMPTS = 4
+
+/** Rotation-recovery diagnostics are silent by default: recovery is a normal,
+ * silent operation and its rare misses are captured for bug reports by
+ * setting PI_MCP_ADAPTER_DEBUG_AUTH=1 rather than shown to the user. */
+const authRecoveryDebug = process.env.PI_MCP_ADAPTER_DEBUG_AUTH === "1"
+
+function authRecoveryLog(message: string): void {
+  if (authRecoveryDebug) console.log(message)
+}
+
+/**
+ * Poll shared credential storage for a refresh token rotated by another
+ * session (single-use refresh tokens retire the presented one on each
+ * grant). Returns the rotated entry, or undefined when nothing changed
+ * before the deadline. Always performs at least one read, even when the
+ * deadline has already passed: a winning write that landed just after a
+ * previous poll's window is caught by the next call instead of costing a
+ * re-auth.
+ */
+async function pollForRotatedToken(
+  serverName: string,
+  serverUrl: string,
+  presentedRefreshToken: string,
+  authStorageOptions: AuthStorageOptions,
+): Promise<AuthEntry | undefined> {
+  const pollDeadline = Date.now() + 1_500
+  for (;;) {
+    invalidateAuthEntryCache(serverName)
+    const fresh = await getAuthForUrl(serverName, serverUrl, authStorageOptions)
+    if (fresh?.tokens?.refreshToken !== undefined && fresh.tokens.refreshToken !== presentedRefreshToken) return fresh
+    if (Date.now() >= pollDeadline) return undefined
+    await new Promise((resolvePoll) => setTimeout(resolvePoll, 100))
+  }
+}
+
 /**
  * Get a valid access token for a server, refreshing if necessary.
  * 
@@ -1155,51 +1298,100 @@ export async function getValidToken(
 
   if (expired === true && entry.tokens.refreshToken) {
     console.log(`MCP Auth: Token expired for ${serverName}, attempting refresh`)
-
-    try {
-      const config = options.definition ? extractOAuthConfig(options.definition) : {}
-      const fetchFn = createOAuthFetch(serverUrl, pluginAwareOAuthHeaders(options.definition), signal)
-      authority()
+    // Updated to each adopted token: the retry only continues while the
+    // shared store keeps advancing past what this session last presented.
+    let presentedRefreshToken = entry.tokens.refreshToken
+    // Another session may have rotated the stored refresh token while this
+    // process held a cached entry; the SDK must read the current token from
+    // shared storage, not a retired one from this process's cache.
+    invalidateAuthEntryCache(serverName)
+    const config = options.definition ? extractOAuthConfig(options.definition) : {}
+    const fetchFn = createOAuthFetch(serverUrl, pluginAwareOAuthHeaders(options.definition), signal)
+    // On invalid_grant the stored token may have been rotated concurrently
+    // after this read; retry once from shared storage before pushing the
+    // session into a needless full re-auth.
+    for (let refreshAttempt = 1; refreshAttempt <= ROTATION_RECOVERY_MAX_ATTEMPTS; refreshAttempt++) {
       const authProvider = new McpOAuthProvider(serverName, serverUrl, config, {
         onRedirect: async () => {},
       }, authStorageOptions, runtime.signal, undefined, authority)
-
       try {
         authProvider.setAuthFetch(fetchFn)
         const clientInfo = await authProvider.clientInformation()
         authority()
         throwIfAborted(signal)
         if (!clientInfo) {
-          console.log(`MCP Auth: No client info for refresh for ${serverName}`)
-          return null
+            console.log(`MCP Auth: No client info for refresh for ${serverName}`)
+            return null
         }
-
         const discovery = applyOAuthConfig(await probeAuthDiscovery(serverUrl, options.definition, signal), config)
         authority()
         throwIfAborted(signal)
         const result = await abortable(runSdkAuth(authProvider, {
-          serverUrl,
-          ...discovery,
-          ...(options.skipIssuerMetadataValidation === true ? { skipIssuerMetadataValidation: true } : {}),
-          fetchFn,
+            serverUrl,
+            ...discovery,
+            ...(options.skipIssuerMetadataValidation === true ? { skipIssuerMetadataValidation: true } : {}),
+            fetchFn,
         }), signal)
         authority()
         throwIfAborted(signal)
         if (result !== "AUTHORIZED") {
-          return null
+            // The SDK falls back to a fresh authorization flow when a refresh grant
+            // is rejected invalid_grant; a rotated token from another session may
+            // already be in shared storage — poll for it and retry while the store
+            // keeps advancing. The rejected-grant signal gates the poll: this
+            // fallback is also reached for network and server errors the SDK
+            // swallowed, where no rotation can have occurred and the poll would
+            // only delay the failure — those fail fast.
+            if (authProvider.tokensInvalidatedByRecovery()) {
+                const adopted = (await pollForRotatedToken(serverName, serverUrl, presentedRefreshToken, authStorageOptions))?.tokens?.refreshToken
+                if (adopted !== undefined) {
+                    authRecoveryLog(`MCP Auth: Refresh token for ${serverName} was rotated by another session; retrying with the shared token`)
+                    presentedRefreshToken = adopted
+                    continue
+                }
+                authRecoveryLog(`MCP Auth: refresh token for ${serverName} was rejected but no rotated token appeared in shared storage; re-auth required`)
+            }
+            return null
         }
         const refreshed = await getAuthForUrl(serverName, serverUrl, authStorageOptions)
         authority()
         throwIfAborted(signal)
         return refreshed?.tokens ?? null
-      } finally {
+      }
+      catch (error) {
+        if (isAbortError(error, signal) || error instanceof OAuthCredentialStoreError)
+            throw error
+        // Gate on a rejected grant: either the error itself is an invalid_grant
+        // OAuthError (SDK variants that do not wrap it), or the SDK orchestrator
+        // already consumed that error, invalidated the stored tokens, and
+        // surfaced the recovery retry's own failure — the provider records the
+        // invalidation. Unrelated failures (network, aborts) fail fast instead
+        // of paying the shared-storage poll. A found rotation retries while the
+        // store keeps advancing (cap above).
+        if (
+            error instanceof OAuthError && error.code === OAuthErrorCode.InvalidGrant
+            || authProvider.tokensInvalidatedByRecovery()
+        ) {
+            const adopted = (await pollForRotatedToken(serverName, serverUrl, presentedRefreshToken, authStorageOptions))?.tokens?.refreshToken
+            if (adopted !== undefined) {
+                authRecoveryLog(`MCP Auth: Refresh token for ${serverName} was rotated by another session; retrying with the shared token`)
+                presentedRefreshToken = adopted
+                continue
+            }
+            authRecoveryLog(`MCP Auth: refresh token for ${serverName} was rejected but no rotated token appeared in shared storage; re-auth required`)
+        }
+        console.error(`MCP Auth: Token refresh failed for ${serverName}`)
+        return null
+      }
+      finally {
         authProvider.deactivate()
       }
-    } catch (error) {
-      if (isAbortError(error, signal) || error instanceof OAuthCredentialStoreError) throw error
-      console.error(`MCP Auth: Token refresh failed for ${serverName}`)
-      return null
     }
+    // Reachable only when every attempt adopted a newer token and the cap
+    // exhausted: the shared token is rotating faster than this session can
+    // adopt it. Debug-only like the other recovery diagnostics.
+    authRecoveryLog(`MCP Auth: refresh token for ${serverName} kept rotating under this session; re-auth required after ${ROTATION_RECOVERY_MAX_ATTEMPTS} attempts`)
+    return null
   }
 
   authority()

@@ -1,3 +1,5 @@
+// Host project-path compatibility; tracking: https://github.com/nicobailon/pi-mcp-adapter/issues/491
+// Remove when upstream supports a project config directory independent of the user config directory.
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -5,6 +7,11 @@ import { join, resolve } from "node:path";
 export function getConfigDirName(): string {
   const configDir = readPiConfig()?.configDir;
   return typeof configDir === "string" && configDir.trim() ? configDir.trim() : ".pi";
+}
+
+export function getMcpProjectConfigDirName(): string {
+  const configDir = readPiConfig()?.mcpProjectConfigDir;
+  return typeof configDir === "string" && configDir.trim() ? configDir.trim() : getConfigDirName();
 }
 
 export function getAgentDir(): string {
@@ -39,12 +46,12 @@ export function getAgentPath(...segments: string[]): string {
  *
  * Falls back to "pi", which is what pi's own APP_NAME resolves to.
  */
-function readPiConfig(): { name?: unknown; configDir?: unknown; clientUri?: unknown } | undefined {
+function readPiConfig(): { name?: unknown; configDir?: unknown; mcpProjectConfigDir?: unknown; clientUri?: unknown } | undefined {
   const dir = process.env.PI_PACKAGE_DIR?.trim()
   if (!dir) return undefined
   try {
     const manifest = JSON.parse(readFileSync(join(resolve(dir), "package.json"), "utf8")) as {
-      piConfig?: { name?: unknown; configDir?: unknown; clientUri?: unknown }
+      piConfig?: { name?: unknown; configDir?: unknown; mcpProjectConfigDir?: unknown; clientUri?: unknown }
     }
     return manifest.piConfig
   } catch {

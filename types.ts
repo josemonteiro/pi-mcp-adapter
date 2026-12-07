@@ -729,9 +729,89 @@ export interface McpConfig {
   claudePlugins?: ClaudePluginConfig[];
 }
 
+export type McpExternalEntryStatus = "connected" | "disconnected" | "error" | "org-managed" | "unavailable";
+
+export interface McpExternalTool {
+  name: string;
+  description?: string;
+  readOnly?: boolean;
+}
+
+export interface McpExternalCatalogEntry {
+  /** Stable identity within this catalog. Never parsed from runtime tool names. */
+  id: string;
+  name: string;
+  description?: string;
+  status: McpExternalEntryStatus;
+  /** Optional display override for the status. */
+  statusLabel?: string;
+  /** Optional error detail for status=error/unavailable. */
+  errorMessage?: string;
+  tools: McpExternalTool[];
+  canAuthenticate?: boolean;
+  canDisconnect?: boolean;
+}
+
+export interface McpExternalCatalogSnapshot {
+  id: string;
+  title: string;
+  entries: McpExternalCatalogEntry[];
+  error?: string;
+}
+
+/**
+ * Host-provided read-only catalog shown alongside configured MCP servers.
+ * The adapter never persists these entries or writes them to MCP config.
+ */
+export interface McpExternalCatalogProvider {
+  id: string;
+  title: string;
+  load(): Promise<McpExternalCatalogEntry[]>;
+  authenticate?(entryId: string): Promise<McpExternalCatalogEntry[]>;
+  disconnect?(entryId: string): Promise<McpExternalCatalogEntry[]>;
+  refresh?(entryId?: string): Promise<McpExternalCatalogEntry[]>;
+}
+
+export interface McpExternalAuthResult {
+  ok: boolean;
+  message?: string;
+  entries?: McpExternalCatalogEntry[];
+}
+
 export interface McpAdapterOptions {
   config?: McpConfig;
   configPath?: string;
+  /** Runtime-scoped servers included in every initialization's startup discovery. Proxy-only and never persisted to config files. */
+  initialRuntimeServers?: Record<string, ServerEntry>;
+  /** Timeout for initial runtime discovery requests only; later tool calls use normal server/global timeouts. */
+  initialRuntimeDiscoveryTimeoutMs?: number;
+  /**
+   * Configured servers to rediscover during initialization even when a valid
+   * cached catalog exists. These are discovery-only: they are never registered
+   * as runtime servers and are not persisted to config files.
+   */
+  startupDiscovery?: {
+    serverNames: string[];
+    /** Timeout for these discovery requests only; later tool calls use normal server/global timeouts. */
+    timeoutMs?: number;
+  };
+  /** In-memory catalog updates for this adapter session, including private-auth scopes. Never persisted by this hook. */
+  onSessionMetadata?: (serverName: string, entry: ServerCacheEntry) => void;
+  /** Create a session-bound observer during each runtime initialization. */
+  createSessionMetadataObserver?: () => (serverName: string, entry: ServerCacheEntry) => void;
+  /** Host-provided catalogs shown in /mcp and status output. Never persisted. */
+  externalCatalogs?: McpExternalCatalogProvider[];
+  /** Optional tie-break for equal search scores; higher values rank first. */
+  serverPriority?: (serverName: string) => number;
+  /**
+   * MCP protocol era applied to every configured server whose entry does not
+   * set `protocolVersion` itself. `"auto"` offers the SDK's default
+   * 2026-07-28+ modern versions with legacy fallback; `"2026-07-28"` pins the
+   * connection to that revision; `"legacy"` keeps pre-2026 behavior. Hosts
+   * opt in explicitly; when omitted, entries without an explicit
+   * `protocolVersion` keep byte-identical pre-2026 behavior.
+   */
+  defaultProtocolVersion?: "legacy" | "auto" | "2026-07-28";
 }
 
 // Alias for clarity
@@ -860,6 +940,11 @@ export interface McpPanelCallbacks {
   refreshCacheAfterReconnect: (serverName: string) => ServerCacheEntry | null;
   /** Present when Pi's built-in MCP has sign-ins the adapter can import. */
   importPiSignIns?: () => { imported: string[]; failed: { server: string; error: string }[] };
+  /** Host-provided catalogs, rendered read-only alongside configured servers. */
+  externalCatalogs?: McpExternalCatalogSnapshot[];
+  authenticateExternal?: (catalogId: string, entryId: string) => Promise<McpExternalAuthResult>;
+  disconnectExternal?: (catalogId: string, entryId: string) => Promise<McpExternalAuthResult>;
+  refreshExternalCatalog?: (catalogId: string, entryId?: string) => Promise<McpExternalCatalogSnapshot | undefined>;
 }
 
 export interface McpPanelResult {
@@ -869,14 +954,22 @@ export interface McpPanelResult {
   cancelled: boolean;
 }
 
+// Host tool-name compatibility; tracking: getkimchi/kimchi#1168 (sanitize MCP
+// tool names to the provider pattern). Remove when upstream sanitizes both name
+// parts and caps wire names at the 128-char provider limit.
+export const MAX_TOOL_NAME_LENGTH = 128;
+
+const INVALID_TOOL_NAME_CHAR = /[^a-zA-Z0-9_-]/g;
+
+function sanitizeNamePart(value: string): string {
+  return value.replace(INVALID_TOOL_NAME_CHAR, "_");
+}
+
 /**
  * Get server prefix based on tool prefix mode.
  */
-function sanitizeServerPrefix(serverName: string, preserveProviderValid = true): string {
-  const validCharacters = preserveProviderValid ? /^[A-Za-z0-9_-]$/ : /^[A-Za-z0-9]$/;
-  return Array.from(serverName, char =>
-    validCharacters.test(char) ? char : `_${char.codePointAt(0)!.toString(16)}_`,
-  ).join("");
+function sanitizeServerPrefix(serverName: string): string {
+  return sanitizeNamePart(serverName);
 }
 
 export function getServerPrefix(
@@ -885,28 +978,51 @@ export function getServerPrefix(
 ): string {
   if (mode === "none") return "";
   if (mode === "short") {
-    let short = sanitizeServerPrefix(serverName.replace(/-?mcp$/i, ""));
+    let short = sanitizeNamePart(serverName.replace(/-?mcp$/i, "").replace(/-/g, "_"));
     if (!short) short = "mcp";
     return short;
   }
-  if (mode === "mcp") return `mcp__${sanitizeServerPrefix(serverName)}`;
-  return sanitizeServerPrefix(serverName);
+  if (mode === "mcp") return `mcp__${sanitizeNamePart(serverName.replace(/-/g, "_"))}`;
+  return sanitizeNamePart(serverName.replace(/-/g, "_"));
 }
 
+const warnedTruncatedNames = new Set<string>();
+
 /**
- * Format a tool name with server prefix.
+ * Format a tool name with server prefix. The result always matches
+ * ^[a-zA-Z0-9_-]{1,128}$: structurally valid tool names pass through
+ * byte-for-byte (hyphens in the tool name are kept), anything else is replaced
+ * with "_". Overlong names are truncated — server prefix first, tool tail
+ * preserved so the model can still reference the tool — with a warning once
+ * per distinct original name.
  */
 export function formatToolName(
   toolName: string,
   serverName: string,
   prefix: ToolPrefix
 ): string {
-  const p = getServerPrefix(serverName, prefix);
-  const sanitized = toolName.replace(/\./g, "_");
-  if (p && sanitized.startsWith(`${p}_`) && sanitized.length > p.length + 1) {
-    return sanitized;
+  const serverPrefix = getServerPrefix(serverName, prefix);
+  const toolPart = sanitizeNamePart(toolName) || "tool";
+  if (serverPrefix && toolPart.startsWith(`${serverPrefix}_`) && toolPart.length > serverPrefix.length + 1) {
+    return truncateToolName(toolPart, toolPart);
   }
-  return p ? `${p}_${sanitized}` : sanitized;
+  const name = serverPrefix ? `${serverPrefix}_${toolPart}` : toolPart;
+  return truncateToolName(name, toolPart);
+}
+
+function truncateToolName(name: string, toolPart: string): string {
+  if (name.length <= MAX_TOOL_NAME_LENGTH) return name;
+  const limited =
+    toolPart.length >= MAX_TOOL_NAME_LENGTH
+      ? toolPart.slice(0, MAX_TOOL_NAME_LENGTH)
+      : `${name.slice(0, MAX_TOOL_NAME_LENGTH - toolPart.length - 1)}_${toolPart}`;
+  if (!warnedTruncatedNames.has(name)) {
+    warnedTruncatedNames.add(name);
+    console.warn(
+      `MCP: tool name "${name}" exceeds ${MAX_TOOL_NAME_LENGTH} chars; truncated to "${limited}" — may collide with similarly-named tools`,
+    );
+  }
+  return limited;
 }
 
 export function resolveToolPrefix(
@@ -990,10 +1106,14 @@ export function formatPromptCommandName(
 }
 
 function getLegacyServerPrefix(serverName: string, mode: ToolPrefix): string {
+  // Pre-sanitization era spellings (vendored ≤2.4.x adapter): only hyphens
+  // were replaced with "_", everything else passed through raw — including
+  // spaces, which is exactly the spelling users see in older provider error
+  // messages and write down in includeTools/excludeTools.
   if (mode === "none") return "";
-  if (mode === "short") return sanitizeServerPrefix(serverName.replace(/-?mcp$/i, ""), false) || "mcp";
-  if (mode === "mcp") return `mcp__${sanitizeServerPrefix(serverName, false)}`;
-  return sanitizeServerPrefix(serverName, false);
+  if (mode === "short") return serverName.replace(/-?mcp$/i, "").replace(/-/g, "_") || "mcp";
+  if (mode === "mcp") return `mcp__${serverName.replace(/-/g, "_")}`;
+  return serverName.replace(/-/g, "_");
 }
 
 function formatLegacyToolName(toolName: string, serverName: string, prefix: ToolPrefix): string {
@@ -1053,13 +1173,25 @@ export function createToolSelectorCandidateIndex(
   };
 }
 
+// Host exclusion compatibility; tracking: getkimchi/kimchi#1168. Patterns
+// fuzzy-match the way master's fix did: hyphens and invalid characters
+// normalize to "_" on BOTH sides, so excludes written with the raw name (as
+// it appears in provider error messages) or the sanitized form both match.
+function normalizeSelectorValue(value: string): string {
+  return value.replace(/[^a-zA-Z0-9_]/g, "_");
+}
+
 export function matchesToolPattern(candidates: Set<string>, patterns?: unknown): boolean {
   if (!Array.isArray(patterns) || patterns.length === 0) return false;
 
   for (const pattern of patterns) {
     if (typeof pattern !== "string") continue;
-    if (!pattern.includes("*") && !pattern.includes("?") && candidates.has(pattern)) {
-      return true;
+    if (!pattern.includes("*") && !pattern.includes("?")) {
+      if (candidates.has(pattern)) return true;
+      const normalized = normalizeSelectorValue(pattern);
+      for (const candidate of candidates) {
+        if (normalizeSelectorValue(candidate) === normalized) return true;
+      }
     }
     if ((pattern.includes("*") || pattern.includes("?")) && [...candidates].some(candidate => globToRegExp(pattern).test(candidate))) {
       return true;

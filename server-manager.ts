@@ -41,7 +41,6 @@ import {
 import { resolveNpxBinary } from "./npx-resolver.ts";
 import { createJsonSchemaValidator } from "./json-schema-validator.ts";
 import { logger } from "./logger.ts";
-import { RESOURCE_MIME_TYPE } from "./ui-app-bridge-helpers.ts";
 import { isBuiltInAgentPlugin } from "./agent-plugin-provenance.ts";
 import { McpOAuthProvider } from "./mcp-oauth-provider.ts";
 import { explainRegistrationRejection, extractOAuthConfig, supportsOAuth, type McpOAuthRuntime } from "./mcp-auth-flow.ts";
@@ -149,8 +148,15 @@ function shouldFallbackToSse(error: unknown, definition: ServerDefinition): bool
   return error instanceof SdkHttpError && [404, 405, 406, 415].includes(error.status);
 }
 
-function resolveVersionNegotiation(definition: ServerDefinition): VersionNegotiationOptions | undefined {
-  switch (definition.protocolVersion) {
+function resolveVersionNegotiation(definition: ServerDefinition, defaultProtocolVersion?: "legacy" | "auto" | "2026-07-28"): VersionNegotiationOptions | undefined {
+  // The host-level default is scoped to connectionless transports: era
+  // negotiation on stdio costs a sacrificial process spawn (the probe spends
+  // the child's one life), so stdio servers keep the legacy handshake unless
+  // the entry pins a version explicitly.
+  const requested =
+    definition.protocolVersion ??
+    (defaultProtocolVersion === "auto" && definition.url === undefined ? "legacy" : defaultProtocolVersion);
+  switch (requested) {
     case undefined:
     case "legacy":
       return undefined;
@@ -159,7 +165,7 @@ function resolveVersionNegotiation(definition: ServerDefinition): VersionNegotia
     case "2026-07-28":
       return { mode: { pin: "2026-07-28" } };
     default:
-      throw new Error(`Invalid MCP protocolVersion: ${String(definition.protocolVersion)}`);
+      throw new Error(`Invalid MCP protocolVersion: ${String(requested)}`);
   }
 }
 
@@ -385,8 +391,15 @@ export class McpServerManager {
   private providerToken: ((provider: string) => Promise<string | undefined>) | undefined;
   private stopped = false;
 
+  /** Host-level protocol era applied to entries without an explicit `protocolVersion`. */
+  private defaultProtocolVersion: "legacy" | "auto" | "2026-07-28" | undefined;
+
   /** Default cwd for stdio servers without an explicit config `cwd`. */
   constructor(private readonly defaultCwd?: string) {}
+
+  setDefaultProtocolVersion(version: "legacy" | "auto" | "2026-07-28" | undefined): void {
+    this.defaultProtocolVersion = version;
+  }
 
   setSamplingConfig(config: ServerSamplingConfig | undefined): void {
     this.samplingConfig = config;
@@ -1451,10 +1464,10 @@ export class McpServerManager {
 
   private buildClientCapabilities(definition: ServerDefinition) {
     return {
-      // openUi: false tells the server there is no UI, so MCP App tools return results instead of deferring to a form.
-      ...(definition.openUi === false
-        ? {}
-        : { extensions: { "io.modelcontextprotocol/ui": { mimeTypes: [RESOURCE_MIME_TYPE] } } }),
+      // Host MCP UI disable: Kimchi does not yet properly support the MCP UI
+      // standard, so the client must not advertise the ui extension capability.
+      // Remove when the harness supports MCP Apps (or adopts an upstream
+      // disable option).
       ...(this.samplingConfig ? { sampling: {} } : {}),
       ...(this.elicitationConfig
         ? {
@@ -1469,7 +1482,7 @@ export class McpServerManager {
 
   private createClient(serverName: string, definition: ServerDefinition): Client {
     const capabilities = this.buildClientCapabilities(definition);
-    const versionNegotiation = resolveVersionNegotiation(definition);
+    const versionNegotiation = resolveVersionNegotiation(definition, this.defaultProtocolVersion);
     let client: Client;
     client = new AdapterClient(
       { name: `pi-mcp-${serverName}`, version: "1.0.0" },
@@ -1714,7 +1727,10 @@ export class McpServerManager {
     }
     const hasImplicitStoredTokens = implicitStoredAuth?.status === "present"
       && implicitStoredAuth.entry.tokens !== undefined;
-    if (hasImplicitStoredTokens) invalidateAuthEntryCache(serverName);
+    // Explicit-OAuth connections refresh through this provider too; a token
+    // another session rotated must not be served from the stale process cache
+    // at connect time.
+    if (hasImplicitStoredTokens || definition.auth === "oauth") invalidateAuthEntryCache(serverName);
     let authState: HttpAuthProviderState = supportsOAuth(definition)
       ? definition.auth === undefined
         ? hasImplicitStoredTokens

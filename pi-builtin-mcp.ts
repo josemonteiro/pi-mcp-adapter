@@ -4,7 +4,17 @@ import { getAgentDir } from "./agent-dir.ts";
 import { loadOnboardingState, updateOnboardingState } from "./onboarding-state.ts";
 
 const BUILTIN_MCP = "builtin:mcp";
-const ADAPTER_VERSION: string = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf-8")).version;
+// Bundled builds (e.g. Bun single-executable apps) have no real package.json on
+// disk: import.meta.url points into the virtual filesystem ($bunfs), and the
+// read would throw at import time, silently skipping the built-in MCP turn-off.
+// Treat the version as unknown there; the onboarding-state gate then never
+// short-circuits, which simply re-checks the settings entry on each start.
+let ADAPTER_VERSION: string = "unknown";
+try {
+	ADAPTER_VERSION = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf-8")).version;
+} catch {
+	// no real package.json under bundled runtimes
+}
 
 /**
  * Once per adapter version, adds `-builtin:mcp` to Pi's user `extensions` unless it already has a

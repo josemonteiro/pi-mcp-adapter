@@ -3,7 +3,6 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
-  DEFAULT_MAX_BYTES,
   DEFAULT_MAX_LINES,
   formatSize,
   truncateHead,
@@ -11,7 +10,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { ContentBlock, McpSettings } from "./types.ts";
 
-export const DEFAULT_MCP_OUTPUT_MAX_BYTES = DEFAULT_MAX_BYTES;
+export const DEFAULT_MCP_OUTPUT_MAX_BYTES = 12 * 1024;
 export const DEFAULT_MCP_OUTPUT_MAX_LINES = DEFAULT_MAX_LINES;
 export const DEFAULT_MCP_DETAILS_MAX_BYTES = 16 * 1024;
 const SCRIPT_PIPE_HINT_MIN_BYTES = 8 * 1024;

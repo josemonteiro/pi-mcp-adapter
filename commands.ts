@@ -4,7 +4,18 @@ import { isDeepStrictEqual } from "node:util";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { OverlayHandle } from "@earendil-works/pi-tui";
 import type { McpExtensionState } from "./state.ts";
-import { isServerDisabled, type McpAuthResult, type McpConfig, type McpPanelCallbacks, type McpPanelResult, type ImportKind } from "./types.ts";
+import {
+  isServerDisabled,
+  type McpAuthResult,
+  type McpConfig,
+  type McpExternalAuthResult,
+  type McpExternalCatalogEntry,
+  type McpExternalCatalogProvider,
+  type McpExternalCatalogSnapshot,
+  type McpPanelCallbacks,
+  type McpPanelResult,
+  type ImportKind,
+} from "./types.ts";
 import {
   ensureCompatibilityImports,
   getSharedConfigPath,
@@ -142,6 +153,63 @@ export async function setupJevSemanticSearch(
   }
 }
 
+export async function loadExternalCatalogs(state: McpExtensionState): Promise<McpExternalCatalogSnapshot[]> {
+  const providers = state.externalCatalogs ?? [];
+  return Promise.all(providers.map(async (provider) => {
+    try {
+      return { id: provider.id, title: provider.title, entries: await provider.load() };
+    } catch (error) {
+      return {
+        id: provider.id,
+        title: provider.title,
+        entries: [],
+        error: sanitizeTerminalText(formatTerminalError(error)),
+      };
+    }
+  }));
+}
+
+function findExternalProvider(state: McpExtensionState, catalogId: string): McpExternalCatalogProvider | undefined {
+  return state.externalCatalogs?.find((provider) => provider.id === catalogId);
+}
+
+async function runExternalAuthAction(
+  state: McpExtensionState,
+  action: "authenticate" | "disconnect",
+  catalogId: string,
+  entryId: string,
+): Promise<McpExternalAuthResult> {
+  const provider = findExternalProvider(state, catalogId);
+  if (!provider) return { ok: false, message: "This catalog is no longer available." };
+  const run = provider[action];
+  if (!run) return { ok: false, message: `This catalog does not support ${action}.` };
+  try {
+    return { ok: true, entries: await run.call(provider, entryId) };
+  } catch (error) {
+    return { ok: false, message: sanitizeTerminalText(formatTerminalError(error)) };
+  }
+}
+
+async function refreshExternalCatalog(
+  state: McpExtensionState,
+  catalogId: string,
+  entryId?: string,
+): Promise<McpExternalCatalogSnapshot | undefined> {
+  const provider = findExternalProvider(state, catalogId);
+  if (!provider) return undefined;
+  try {
+    const entries = provider.refresh ? await provider.refresh(entryId) : await provider.load();
+    return { id: provider.id, title: provider.title, entries };
+  } catch (error) {
+    return {
+      id: provider.id,
+      title: provider.title,
+      entries: [],
+      error: sanitizeTerminalText(formatTerminalError(error)),
+    };
+  }
+}
+
 export async function showStatus(state: McpExtensionState, ctx: ExtensionContext): Promise<void> {
   if (!ctx.hasUI) return;
 
@@ -203,6 +271,26 @@ export async function showStatus(state: McpExtensionState, ctx: ExtensionContext
 
     const toolSuffix = failed ? "" : ` (${toolCount} tools${status.startsWith("cached") ? ", cached" : ""})`;
     lines.push(`${statusIcon} ${name}: ${status}${toolSuffix}`);
+  }
+
+  const externalCatalogs = await loadExternalCatalogs(state);
+  for (const catalog of externalCatalogs) {
+    lines.push("", `${catalog.title}:`);
+    if (catalog.error) {
+      lines.push(`⚠ ${catalog.error}`);
+      continue;
+    }
+    if (catalog.entries.length === 0) {
+      lines.push("No connectors available");
+      continue;
+    }
+    for (const entry of catalog.entries) {
+      const status = entry.statusLabel ?? entry.status;
+      const icon = entry.status === "connected" || entry.status === "org-managed" ? "✓" : entry.status === "error" || entry.status === "unavailable" ? "✗" : "⚠";
+      const toolSuffix = ` (${entry.tools.length} tools)`;
+      const detail = entry.errorMessage ? ` — ${sanitizeTerminalText(entry.errorMessage)}` : "";
+      lines.push(`${icon} ${sanitizeTerminalText(entry.name)}: ${sanitizeTerminalText(status)}${toolSuffix}${detail}`);
+    }
   }
 
   if (state.config.settings?.freezeDirectTools === true) {
@@ -705,6 +793,7 @@ function buildMcpPanelCallbacks(
   config: McpConfig,
   ctx: ExtensionContext,
   getOverlayHandle?: () => OverlayHandle | undefined,
+  externalCatalogs?: McpExternalCatalogSnapshot[],
 ): McpPanelCallbacks {
   // Panel-only diagnostics keep status inspection from mutating connection
   // failure state while allowing the existing panel failure UI to show why the
@@ -762,9 +851,14 @@ function buildMcpPanelCallbacks(
     getFailureMessage: (serverName: string) => state.blockedProjectServers?.get(serverName)?.reason
       ?? authStatusFailures.get(serverName) ?? getFailureMessage(state, serverName),
     refreshCacheAfterReconnect: (serverName: string) => {
-      const freshCache = loadMetadataCache();
-      return freshCache?.servers?.[serverName] ?? null;
+      // Match openMcpPanel(): private and zero-TTL entries captured by this
+      // session are valid here, including after a live ctrl+r reconnect.
+      return withSessionMetadata(loadMetadataCache(), state.config, state.sessionMetadata)?.servers?.[serverName] ?? null;
     },
+    ...(externalCatalogs !== undefined ? { externalCatalogs } : {}),
+    authenticateExternal: (catalogId, entryId) => runExternalAuthAction(state, "authenticate", catalogId, entryId),
+    disconnectExternal: (catalogId, entryId) => runExternalAuthAction(state, "disconnect", catalogId, entryId),
+    refreshExternalCatalog: (catalogId, entryId) => refreshExternalCatalog(state, catalogId, entryId),
   };
 }
 
@@ -798,7 +892,8 @@ export async function openMcpPanel(
   const { lines: noticeLines, fingerprint } = buildSharedConfigNoticeLines(configPath, ctx.cwd);
 
   let overlayHandle: OverlayHandle | undefined;
-  const callbacks = buildMcpPanelCallbacks(state, config, ctx, () => overlayHandle);
+  const externalCatalogs = await loadExternalCatalogs(state);
+  const callbacks = buildMcpPanelCallbacks(state, config, ctx, () => overlayHandle, externalCatalogs);
 
   const { createMcpPanel } = await import("./mcp-panel.ts");
   let configChanged = false;
@@ -880,17 +975,19 @@ export async function openMcpPanel(
   return { configChanged };
 }
 
-export async function openMcpAuthPanel(
+/**
+ * Remote-capable `/mcp-auth` fallback for modes without TUI overlays (rpc, ACP).
+ *
+ * `canRenderPanel()` gates the AltScreen picker on `ctx.mode === "tui"`, so
+ * protocol hosts used to hit a dead end on bare `/mcp-auth`. Those hosts do
+ * implement the dialog primitives (`ui.select`, `ui.input`), so ask for the
+ * server with a plain select and run the same per-server authenticateServer
+ * flow that `/mcp-auth <server>` uses — including the post-auth reconnect.
+ */
+async function openMcpAuthFallback(
   state: McpExtensionState,
-  pi: ExtensionAPI,
   ctx: ExtensionContext,
-  configOverridePath?: string,
 ): Promise<PanelFlowResult> {
-  if (!ctx.hasUI) return { configChanged: false };
-  if (!canRenderPanel(ctx)) {
-    ctx.ui.notify(`The interactive MCP auth panel is only available in the terminal UI (current mode: ${ctx.mode}). Use /mcp-auth <server> to authenticate a specific server.`, "info");
-    return { configChanged: false };
-  }
   if (state.programmaticConfig) {
     ctx.ui.notify("Use /mcp-auth <server> to authenticate a server from the in-memory SDK config.", "info");
     return { configChanged: false };
@@ -905,11 +1002,49 @@ export async function openMcpAuthPanel(
     return { configChanged: false };
   }
 
+  const names = oauthServers.map(([name]) => name);
+  let serverName: string | undefined = names[0];
+  if (names.length > 1) {
+    serverName = await ctx.ui.select("Select an OAuth MCP server to authenticate", names);
+  }
+  if (!serverName) return { configChanged: false };
+
+  const result = await authenticateServer(serverName, config, ctx, state.owner?.signal, state.oauthRuntime);
+  if (result.ok) {
+    await reconnectServer(state, ctx, serverName);
+  }
+  return { configChanged: false };
+}
+
+export async function openMcpAuthPanel(
+  state: McpExtensionState,
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  configOverridePath?: string,
+): Promise<PanelFlowResult> {
+  if (!ctx.hasUI) return { configChanged: false };
+  if (!canRenderPanel(ctx)) {
+    return openMcpAuthFallback(state, ctx);
+  }
+  if (state.programmaticConfig) {
+    ctx.ui.notify("Use /mcp-auth <server> to authenticate a server from the in-memory SDK config.", "info");
+    return { configChanged: false };
+  }
+
+  const config = state.config;
+  const oauthServers = Object.entries(config.mcpServers).filter(
+    ([, definition]) => !isServerDisabled(definition) && supportsOAuth(definition),
+  );
   const cache = loadMetadataCache();
   const configPath = pi.getFlag("mcp-config") as string | undefined ?? configOverridePath;
   const provenanceMap = getServerProvenance(configPath, ctx.cwd);
+  const externalCatalogs = await loadExternalCatalogs(state);
+  if (oauthServers.length === 0 && !externalCatalogs.some((catalog) => catalog.entries.some((entry) => entry.canAuthenticate))) {
+    ctx.ui.notify("No OAuth-capable MCP servers are configured.", "warning");
+    return { configChanged: false };
+  }
   let overlayHandle: OverlayHandle | undefined;
-  const callbacks = buildMcpPanelCallbacks(state, config, ctx, () => overlayHandle);
+  const callbacks = buildMcpPanelCallbacks(state, config, ctx, () => overlayHandle, externalCatalogs);
   const { createMcpPanel } = await import("./mcp-panel.ts");
 
   await new Promise<void>((resolve) => {
@@ -935,3 +1070,4 @@ export async function openMcpAuthPanel(
 
   return { configChanged: false };
 }
+

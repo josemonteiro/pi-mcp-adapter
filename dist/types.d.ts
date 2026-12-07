@@ -519,9 +519,83 @@ export interface McpConfig {
     settings?: McpSettings;
     claudePlugins?: ClaudePluginConfig[];
 }
+export type McpExternalEntryStatus = "connected" | "disconnected" | "error" | "org-managed" | "unavailable";
+export interface McpExternalTool {
+    name: string;
+    description?: string;
+    readOnly?: boolean;
+}
+export interface McpExternalCatalogEntry {
+    /** Stable identity within this catalog. Never parsed from runtime tool names. */
+    id: string;
+    name: string;
+    description?: string;
+    status: McpExternalEntryStatus;
+    /** Optional display override for the status. */
+    statusLabel?: string;
+    /** Optional error detail for status=error/unavailable. */
+    errorMessage?: string;
+    tools: McpExternalTool[];
+    canAuthenticate?: boolean;
+    canDisconnect?: boolean;
+}
+export interface McpExternalCatalogSnapshot {
+    id: string;
+    title: string;
+    entries: McpExternalCatalogEntry[];
+    error?: string;
+}
+/**
+ * Host-provided read-only catalog shown alongside configured MCP servers.
+ * The adapter never persists these entries or writes them to MCP config.
+ */
+export interface McpExternalCatalogProvider {
+    id: string;
+    title: string;
+    load(): Promise<McpExternalCatalogEntry[]>;
+    authenticate?(entryId: string): Promise<McpExternalCatalogEntry[]>;
+    disconnect?(entryId: string): Promise<McpExternalCatalogEntry[]>;
+    refresh?(entryId?: string): Promise<McpExternalCatalogEntry[]>;
+}
+export interface McpExternalAuthResult {
+    ok: boolean;
+    message?: string;
+    entries?: McpExternalCatalogEntry[];
+}
 export interface McpAdapterOptions {
     config?: McpConfig;
     configPath?: string;
+    /** Runtime-scoped servers included in every initialization's startup discovery. Proxy-only and never persisted to config files. */
+    initialRuntimeServers?: Record<string, ServerEntry>;
+    /** Timeout for initial runtime discovery requests only; later tool calls use normal server/global timeouts. */
+    initialRuntimeDiscoveryTimeoutMs?: number;
+    /**
+     * Configured servers to rediscover during initialization even when a valid
+     * cached catalog exists. These are discovery-only: they are never registered
+     * as runtime servers and are not persisted to config files.
+     */
+    startupDiscovery?: {
+        serverNames: string[];
+        /** Timeout for these discovery requests only; later tool calls use normal server/global timeouts. */
+        timeoutMs?: number;
+    };
+    /** In-memory catalog updates for this adapter session, including private-auth scopes. Never persisted by this hook. */
+    onSessionMetadata?: (serverName: string, entry: ServerCacheEntry) => void;
+    /** Create a session-bound observer during each runtime initialization. */
+    createSessionMetadataObserver?: () => (serverName: string, entry: ServerCacheEntry) => void;
+    /** Host-provided catalogs shown in /mcp and status output. Never persisted. */
+    externalCatalogs?: McpExternalCatalogProvider[];
+    /** Optional tie-break for equal search scores; higher values rank first. */
+    serverPriority?: (serverName: string) => number;
+    /**
+     * MCP protocol era applied to every configured server whose entry does not
+     * set `protocolVersion` itself. `"auto"` offers the SDK's default
+     * 2026-07-28+ modern versions with legacy fallback; `"2026-07-28"` pins the
+     * connection to that revision; `"legacy"` keeps pre-2026 behavior. Hosts
+     * opt in explicitly; when omitted, entries without an explicit
+     * `protocolVersion` keep byte-identical pre-2026 behavior.
+     */
+    defaultProtocolVersion?: "legacy" | "auto" | "2026-07-28";
 }
 export type ServerDefinition = ServerEntry;
 export interface ToolMetadata {
@@ -644,6 +718,11 @@ export interface McpPanelCallbacks {
             error: string;
         }[];
     };
+    /** Host-provided catalogs, rendered read-only alongside configured servers. */
+    externalCatalogs?: McpExternalCatalogSnapshot[];
+    authenticateExternal?: (catalogId: string, entryId: string) => Promise<McpExternalAuthResult>;
+    disconnectExternal?: (catalogId: string, entryId: string) => Promise<McpExternalAuthResult>;
+    refreshExternalCatalog?: (catalogId: string, entryId?: string) => Promise<McpExternalCatalogSnapshot | undefined>;
 }
 export interface McpPanelResult {
     changes: Map<string, true | string[] | false>;
@@ -651,9 +730,15 @@ export interface McpPanelResult {
     disabledChanges: Map<string, boolean>;
     cancelled: boolean;
 }
+export declare const MAX_TOOL_NAME_LENGTH = 128;
 export declare function getServerPrefix(serverName: string, mode: ToolPrefix): string;
 /**
- * Format a tool name with server prefix.
+ * Format a tool name with server prefix. The result always matches
+ * ^[a-zA-Z0-9_-]{1,128}$: structurally valid tool names pass through
+ * byte-for-byte (hyphens in the tool name are kept), anything else is replaced
+ * with "_". Overlong names are truncated — server prefix first, tool tail
+ * preserved so the model can still reference the tool — with a warning once
+ * per distinct original name.
  */
 export declare function formatToolName(toolName: string, serverName: string, prefix: ToolPrefix): string;
 export declare function resolveToolPrefix(definition?: Pick<ServerEntry, "toolPrefix">, globalPrefix?: ToolPrefix): ToolPrefix;

@@ -139,7 +139,7 @@ class CollapsibleText implements Component {
   private readonly fullText: Text;
   private readonly footerText: Text;
   private collapsedText: { charBudget: number; fullyIncluded: boolean; text: Text } | null = null;
-  private collapsedRender: { width: number; charBudget: number; lines: string[] } | null = null;
+  private collapsedRender: { width: number; charBudget: number; lines: readonly string[] } | null = null;
 
   constructor(
     private readonly text: string,
@@ -153,7 +153,7 @@ class CollapsibleText implements Component {
     this.footerText = new Text(`${ellipsis}\n${expandHint}`, 0, 0);
   }
 
-  render(width: number): string[] {
+  render(width: number): readonly string[] {
     if (this.expanded) {
       return this.fullText.render(width);
     }
