@@ -378,4 +378,3 @@ export function isToolAllowed(toolName, serverName, prefix, includeTools, exclud
     return isToolIncluded(toolName, serverName, prefix, includeTools, otherCurrentCandidates)
         && !isToolExcluded(toolName, serverName, prefix, excludeTools, otherCurrentCandidates);
 }
-//# sourceMappingURL=types.js.map

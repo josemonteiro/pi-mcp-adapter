@@ -668,12 +668,14 @@ export function updateMetadataCache(
 export function refreshServerCatalog(
   state: McpExtensionState,
   serverName: string,
+  signal?: AbortSignal,
 ): Promise<ServerCacheEntry | undefined> {
   let refreshes = catalogRefreshes.get(state);
   if (!refreshes) catalogRefreshes.set(state, refreshes = new Map());
   const existing = refreshes.get(serverName);
   if (existing) return existing;
-  const pass = refreshServerCatalogUncached(state, serverName).finally(() => {
+  const refreshSignal = signal ? combineAbortSignals(state.owner.signal, signal) : state.owner.signal;
+  const pass = refreshServerCatalogUncached(state, serverName, refreshSignal).finally(() => {
     if (refreshes.get(serverName) === pass) refreshes.delete(serverName);
   });
   refreshes.set(serverName, pass);
@@ -683,6 +685,7 @@ export function refreshServerCatalog(
 async function refreshServerCatalogUncached(
   state: McpExtensionState,
   serverName: string,
+  signal: AbortSignal | undefined,
 ): Promise<ServerCacheEntry | undefined> {
   state.owner.throwIfInactive();
   const definition = state.config.mcpServers[serverName];
@@ -691,7 +694,7 @@ async function refreshServerCatalogUncached(
 
   const current = state.manager.getConnection(serverName);
   if (current?.status === "connected") {
-    const result = await state.manager.refreshTools(serverName, current, state.owner.signal);
+    const result = await state.manager.refreshTools(serverName, current, signal);
     if (result === "superseded") throw new Error(`MCP server "${serverName}" changed while refreshing`);
     if (result === "refresh-timeout") throw new Error(`MCP server "${serverName}" timed out while refreshing`);
     const connection = state.manager.getConnection(serverName);
@@ -702,7 +705,7 @@ async function refreshServerCatalogUncached(
   }
 
   const resident = (definition.lifecycle ?? "lazy") !== "lazy" || getEffectiveIdleTimeoutMinutes(state, serverName) === 0;
-  const connection = await state.manager.connect(serverName, definition, state.owner.signal);
+  const connection = await state.manager.connect(serverName, definition, signal);
   if (connection.status === "needs-auth") {
     if (!resident) await state.manager.close(serverName);
     throw new Error(`MCP server "${serverName}" requires authentication`);

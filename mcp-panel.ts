@@ -1051,17 +1051,20 @@ class McpPanel {
       return;
     }
     const authKey = server.authKey ?? server.name;
+    const controller = new AbortController();
+    this.authAbort = controller;
     this.authInFlight = authKey;
     this.authNotice = `Refreshing ${name}...`;
     this.tui.requestRender();
     try {
-      const snapshot = await this.callbacks.refreshExternalCatalog(server.externalCatalogId, server.externalEntryId);
+      const snapshot = await this.callbacks.refreshExternalCatalog(server.externalCatalogId, server.externalEntryId, controller.signal);
       if (snapshot) this.replaceExternalCatalog(snapshot);
       this.authNotice = `${name} refreshed.`;
     } catch (error) {
       const message = sanitizeDisplayText(error instanceof Error ? error.message : String(error));
       this.authNotice = `Refresh failed for ${name}: ${message}`;
     } finally {
+      if (this.authAbort === controller) this.authAbort = null;
       if (this.authInFlight === authKey) this.authInFlight = null;
       this.tui.requestRender();
     }
@@ -1085,7 +1088,8 @@ class McpPanel {
       const result = await this.callbacks.disconnectExternal(server.externalCatalogId, server.externalEntryId, controller.signal);
       if (result.ok) {
         if (result.entries) this.applyExternalEntries(server, result.entries);
-        this.authNotice = `Disconnected ${name}. Local access was removed; the provider grant may remain.`;
+        const notice = sanitizeDisplayText(result.notice ?? "");
+        this.authNotice = `Disconnected ${name}. Local access was removed; the provider grant may remain.${notice ? ` ${notice}` : ""}`;
       } else {
         const message = sanitizeDisplayText(result.message ?? "");
         this.authNotice = `Disconnect failed for ${name}${message ? `: ${message}` : "."}`;

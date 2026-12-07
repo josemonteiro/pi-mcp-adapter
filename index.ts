@@ -139,6 +139,7 @@ export const MCP_REFRESH_CATALOG_VERSION = 1 as const;
 export interface McpRefreshCatalogRequest {
   version: typeof MCP_REFRESH_CATALOG_VERSION;
   serverName: string;
+  signal?: AbortSignal;
   result?: Promise<ServerCacheEntry | undefined>;
 }
 
@@ -969,7 +970,7 @@ function installMcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions) {
       },
     };
   };
-  const refreshConfiguredCatalog = async (serverName: string): Promise<ServerCacheEntry | undefined> => {
+  const refreshConfiguredCatalog = async (serverName: string, signal?: AbortSignal): Promise<ServerCacheEntry | undefined> => {
     if (typeof serverName !== "string" || serverName.trim() === "") {
       throw new Error("MCP catalog refresh requires a non-empty server name");
     }
@@ -977,7 +978,7 @@ function installMcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions) {
     if (!targetState) throw new Error("MCP is not initialized");
     const guard = captureRuntimeGuard(targetState);
     const core = await loadForRuntime(loadCoreRuntime, guard);
-    return core.refreshServerCatalog(targetState, serverName);
+    return core.refreshServerCatalog(targetState, serverName, signal);
   };
   runtimeRegistrars.set(pi, registerAdapterServer);
   runtimeSnapshotters.set(pi, getRuntimeServerSnapshot);
@@ -1018,7 +1019,7 @@ function installMcpAdapter(pi: ExtensionAPI, options: McpAdapterOptions) {
       request.result = Promise.reject(new Error(`Unsupported MCP catalog refresh version: ${String(request.version)}`));
       return;
     }
-    request.result = refreshConfiguredCatalog(request.serverName);
+    request.result = refreshConfiguredCatalog(request.serverName, request.signal);
   });
   pi.events.on(MCP_RUNTIME_TOOL_CALL_EVENT, (rawRequest: unknown) => {
     if (typeof rawRequest !== "object" || rawRequest === null || Array.isArray(rawRequest)) return;
@@ -2494,13 +2495,14 @@ export function registerMcpServer(options: { pi: ExtensionAPI; name: string; def
  * runtime server. Connected servers refresh in place; disconnected lazy
  * servers are connected only for the listing and then closed.
  */
-export function refreshMcpServerCatalog(options: { pi: ExtensionAPI; serverName: string }): Promise<ServerCacheEntry | undefined> {
-  const { pi, serverName } = options;
+export function refreshMcpServerCatalog(options: { pi: ExtensionAPI; serverName: string; signal?: AbortSignal }): Promise<ServerCacheEntry | undefined> {
+  const { pi, serverName, signal } = options;
   const refresh = runtimeCatalogRefreshers.get(pi);
   if (refresh) return refresh(serverName);
   const request: McpRefreshCatalogRequest = {
     version: MCP_REFRESH_CATALOG_VERSION,
     serverName,
+    ...(signal !== undefined ? { signal } : {}),
   };
   pi.events.emit(MCP_REFRESH_CATALOG_EVENT, request);
   if (!request.result) {

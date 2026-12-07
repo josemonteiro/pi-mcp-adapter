@@ -561,7 +561,9 @@ export interface McpExternalCatalogProvider {
     disconnect?(entryId: string, options?: {
         signal?: AbortSignal;
     }): Promise<McpExternalAuthResult>;
-    refresh?(entryId?: string): Promise<McpExternalCatalogEntry[]>;
+    refresh?(entryId?: string, options?: {
+        signal?: AbortSignal;
+    }): Promise<McpExternalCatalogEntry[]>;
 }
 export interface McpExternalAuthResult {
     ok: boolean;
@@ -730,7 +732,7 @@ export interface McpPanelCallbacks {
     externalCatalogs?: McpExternalCatalogSnapshot[];
     authenticateExternal?: (catalogId: string, entryId: string, signal?: AbortSignal) => Promise<McpExternalAuthResult>;
     disconnectExternal?: (catalogId: string, entryId: string, signal?: AbortSignal) => Promise<McpExternalAuthResult>;
-    refreshExternalCatalog?: (catalogId: string, entryId?: string) => Promise<McpExternalCatalogSnapshot | undefined>;
+    refreshExternalCatalog?: (catalogId: string, entryId?: string, signal?: AbortSignal) => Promise<McpExternalCatalogSnapshot | undefined>;
 }
 export interface McpPanelResult {
     changes: Map<string, true | string[] | false>;

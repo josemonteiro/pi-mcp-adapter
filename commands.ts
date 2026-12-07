@@ -195,11 +195,12 @@ async function refreshExternalCatalog(
   state: McpExtensionState,
   catalogId: string,
   entryId?: string,
+  signal?: AbortSignal,
 ): Promise<McpExternalCatalogSnapshot | undefined> {
   const provider = findExternalProvider(state, catalogId);
   if (!provider) return undefined;
   try {
-    const entries = provider.refresh ? await provider.refresh(entryId) : await provider.load();
+    const entries = provider.refresh ? await provider.refresh(entryId, signal ? { signal } : {}) : await provider.load();
     return { id: provider.id, title: provider.title, entries };
   } catch (error) {
     return {
@@ -867,7 +868,7 @@ function buildMcpPanelCallbacks(
     ...(externalCatalogs !== undefined ? { externalCatalogs } : {}),
     authenticateExternal: (catalogId, entryId, signal) => runExternalAuthAction(state, "authenticate", catalogId, entryId, signal),
     disconnectExternal: (catalogId, entryId, signal) => runExternalAuthAction(state, "disconnect", catalogId, entryId, signal),
-    refreshExternalCatalog: (catalogId, entryId) => refreshExternalCatalog(state, catalogId, entryId),
+    refreshExternalCatalog: (catalogId, entryId, signal) => refreshExternalCatalog(state, catalogId, entryId, signal),
   };
 }
 
