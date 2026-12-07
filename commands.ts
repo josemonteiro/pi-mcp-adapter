@@ -997,21 +997,22 @@ async function openMcpAuthFallback(
   state: McpExtensionState,
   ctx: ExtensionContext,
 ): Promise<PanelFlowResult> {
-  if (state.programmaticConfig) {
-    ctx.ui.notify("Use /mcp-auth <server> to authenticate a server from the in-memory SDK config.", "info");
-    return { configChanged: false };
-  }
-
   const config = state.config;
-  const oauthServers = Object.entries(config.mcpServers).filter(
-    ([, definition]) => !isServerDisabled(definition) && supportsOAuth(definition),
-  );
   const externalCatalogs = await loadExternalCatalogs(state);
   const externalChoices = externalCatalogs.flatMap((catalog) =>
     catalog.entries
       .filter((entry) => entry.canAuthenticate)
       .map((entry) => ({ label: `${catalog.title}: ${entry.name}`, catalogId: catalog.id, entryId: entry.id })),
   );
+  if (state.programmaticConfig && externalChoices.length === 0) {
+    ctx.ui.notify("Use /mcp-auth <server> to authenticate a server from the in-memory SDK config.", "info");
+    return { configChanged: false };
+  }
+  const oauthServers = state.programmaticConfig
+    ? []
+    : Object.entries(config.mcpServers).filter(
+        ([, definition]) => !isServerDisabled(definition) && supportsOAuth(definition),
+      );
   if (oauthServers.length === 0 && externalChoices.length === 0) {
     ctx.ui.notify("No OAuth-capable MCP servers are configured.", "warning");
     return { configChanged: false };
