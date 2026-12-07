@@ -1059,6 +1059,10 @@ export async function openMcpAuthPanel(
     return openMcpAuthFallback(state, ctx);
   }
   if (state.programmaticConfig) {
+    const externalCatalogs = await loadExternalCatalogs(state);
+    if (externalCatalogs.some((catalog) => catalog.entries.some((entry) => entry.canAuthenticate))) {
+      return openMcpAuthFallback(state, ctx);
+    }
     ctx.ui.notify("Use /mcp-auth <server> to authenticate a server from the in-memory SDK config.", "info");
     return { configChanged: false };
   }
