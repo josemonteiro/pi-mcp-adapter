@@ -163,7 +163,7 @@ export interface McpRuntimeToolCallRequest {
 // Fast path for callers that share the adapter's module and ExtensionAPI.
 const runtimeRegistrars = new WeakMap<ExtensionAPI, (name: string, definition: ServerEntry) => McpServerRegistration>();
 const runtimeSnapshotters = new WeakMap<ExtensionAPI, (name: string) => McpRuntimeServerSnapshot>();
-const runtimeCatalogRefreshers = new WeakMap<ExtensionAPI, (serverName: string) => Promise<ServerCacheEntry | undefined>>();
+const runtimeCatalogRefreshers = new WeakMap<ExtensionAPI, (serverName: string, signal?: AbortSignal) => Promise<ServerCacheEntry | undefined>>();
 
 function resolveProgrammaticClaudePluginPath(path: string, cwd: string): string {
   if (path === "~") return resolve(process.env.HOME ?? "", ".");
@@ -2498,7 +2498,7 @@ export function registerMcpServer(options: { pi: ExtensionAPI; name: string; def
 export function refreshMcpServerCatalog(options: { pi: ExtensionAPI; serverName: string; signal?: AbortSignal }): Promise<ServerCacheEntry | undefined> {
   const { pi, serverName, signal } = options;
   const refresh = runtimeCatalogRefreshers.get(pi);
-  if (refresh) return refresh(serverName);
+  if (refresh) return refresh(serverName, signal);
   const request: McpRefreshCatalogRequest = {
     version: MCP_REFRESH_CATALOG_VERSION,
     serverName,
